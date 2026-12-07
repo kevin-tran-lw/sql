@@ -14,7 +14,9 @@ CREATE OR ALTER PROCEDURE dbo.CheckOffShoreDesignOrder3
     -- Kevin-only application option for exercising the Offshore workflow without merging the
     -- generated demand into production ORDER, IN_HOUSE, or ORDER_BONUS demand. 
     -- THIS IS A TEST ONLY BIT FOR CREATING TEST DATA, DEFAULT 0 WILL RUN THE SP AS NORMAL
-    @testData BIT = 0
+    @testData BIT = 0,
+    -- Optional JSON object mapping design IDs to {type, quantity}. Legacy format strings default to one.
+    @sampleRequests NVARCHAR(MAX) = NULL
 AS
 BEGIN
     /*
@@ -106,6 +108,7 @@ BEGIN
             6. Insert missing active DESIGN_ORDERS records for newly added designs.
             7. Insert missing DESIGN_ORDER_DTL rows linking this order to its Design Orders.
             7a. Sync this order's ORDER_BONUS (orderType 3) demand and detail rows.
+            7b. Re-link orphaned live Quote Requests to this order's re-created Design Order.
             8. Insert required Sample Requests and capture inserted rows.
             9. Insert Sample Request timeline/status records.
             10. Insert Art Production Requests for designs missing production files.
@@ -503,67 +506,189 @@ BEGIN
         FROM @bonusAdjusted a
         WHERE a.previousQuantity <> a.newQuantity;
 
+        UPDATE sr
+        SET sr.designOrdersId = replacement.id
+        FROM dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST sr
+        CROSS APPLY (
+            SELECT TOP (1) demand.id
+            FROM dbo.DESIGN_ORDERS demand
+            WHERE demand.design = sr.designId
+                AND demand.vendor = sr.vendor
+                AND demand.[status] < 2
+                AND demand.po IS NULL
+                AND demand.orderType = @demandOrderType
+                AND EXISTS (
+                    SELECT 1
+                    FROM dbo.DESIGN_ORDER_DTL detail
+                    WHERE detail.id = demand.id
+                        AND detail.orderId = @id
+                        AND detail.quantity > 0
+                )
+            ORDER BY demand.id DESC
+        ) replacement
+        WHERE sr.cancelledAt IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM dbo.DESIGN_ORDERS original
+                WHERE original.id = sr.designOrdersId
+            )
+            -- Approved requests are re-linked too: an approved request stays the design and vendor's only
+            -- non-cancelled request, so it never comes back through the insert below. Skipped once a PO has been
+            -- placed for the design and vendor since the request was created, so a completed earlier cycle's
+            -- sample cannot attach to a repeat order and bring its history with it.
+            AND NOT EXISTS (
+                SELECT 1
+                FROM dbo.OFFSHORE_DESIGN_ORDER_HDR poHeader
+                JOIN dbo.OFFSHORE_DESIGN_ORDER_DTL poLine ON poLine.po = poHeader.po
+                WHERE poHeader.vendor = sr.vendor
+                    AND poLine.designId = sr.designId
+                    AND poHeader.cancelledAt IS NULL
+                    AND poLine.cancelledAt IS NULL
+                    AND poHeader.createdAt >= sr.createdAt
+            );
+
+        /*
+            Re-link orphaned Quote Requests. Deleting a Design Order (for example when an order is returned to
+            Manager's Approval) sets designOrdersId to NULL on its Quote Request. The Quote Requests step below
+            will not create a new request while a live one exists, so without this the live quote stays detached
+            from the Design Order this approval re-creates.
+            - Only live requests (not closed 99 or retired 98) whose Design Order no longer exists.
+            - Skipped once a PO has been placed for the design and vendor since the request was created, so an
+              older completed quote cannot attach to a repeat order and bring its history with it.
+        */
+        UPDATE qr
+        SET qr.designOrdersId = replacement.id
+        FROM dbo.OFFSHORE_DESIGN_QUOTE_REQUEST qr
+        CROSS APPLY (
+            SELECT TOP (1) demand.id
+            FROM dbo.DESIGN_ORDERS demand
+            WHERE demand.design = qr.designId
+                AND demand.vendor = qr.vendor
+                AND demand.[status] < 2
+                AND demand.po IS NULL
+                AND demand.orderType = @demandOrderType
+                AND EXISTS (
+                    SELECT 1
+                    FROM dbo.DESIGN_ORDER_DTL detail
+                    WHERE detail.id = demand.id
+                        AND detail.orderId = @id
+                        AND detail.quantity > 0
+                )
+            ORDER BY demand.id DESC
+        ) replacement
+        WHERE ISNULL(qr.[status], 0) NOT IN (98, 99)
+            AND NOT EXISTS (
+                SELECT 1
+                FROM dbo.DESIGN_ORDERS original
+                WHERE original.id = qr.designOrdersId
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                FROM dbo.OFFSHORE_DESIGN_ORDER_HDR poHeader
+                JOIN dbo.OFFSHORE_DESIGN_ORDER_DTL poLine ON poLine.po = poHeader.po
+                WHERE poHeader.vendor = qr.vendor
+                    AND poLine.designId = qr.designId
+                    AND poHeader.cancelledAt IS NULL
+                    AND poLine.cancelledAt IS NULL
+                    AND poHeader.createdAt >= qr.createdAt
+            );
+
         -- ===================================== Sample Requests ========================================
 
-        -- A physical-sample selection upgrades a shared pending photo-only request for the same
-        -- design/vendor. Approved requests remain historical and are not reopened. As with the
+        DECLARE @sampleSelection TABLE (
+            -- quantity is the physical sample count the manager entered. NULL for digital-only
+            -- selections and for physical selections without one (the legacy list), which create
+            -- one sample and leave an existing request's quantity unchanged.
+            designId VARCHAR(12) PRIMARY KEY, photo BIT, physical BIT, quantity INT NULL
+        );
+
+        INSERT INTO @sampleSelection (designId, photo, physical, quantity)
+        SELECT sku.id,
+            CASE WHEN selection.mode = 'physical' THEN 0 ELSE 1 END,
+            CASE WHEN selection.mode = 'digital' THEN 0 ELSE 1 END,
+            CASE WHEN selection.mode <> 'digital'
+                THEN TRY_CAST(JSON_VALUE(payload.selection, '$.quantity') AS INT) END
+        FROM (SELECT DISTINCT id FROM #offShoreSKUs) sku
+        LEFT JOIN OPENJSON(@sampleRequests) requested
+            ON requested.[key] COLLATE DATABASE_DEFAULT = UPPER(RTRIM(sku.id))
+        CROSS APPLY (
+            SELECT CASE WHEN requested.[type] = 5 THEN requested.[value] END AS selection
+        ) payload
+        CROSS APPLY (
+            SELECT COALESCE(
+                JSON_VALUE(payload.selection, '$.type'),
+                CASE WHEN requested.[type] = 1 THEN requested.[value] END,
+                CASE WHEN EXISTS (SELECT 1 FROM @physicalSamples old WHERE old.id = sku.id) THEN 'both' END
+            ) AS mode
+        ) selection
+        WHERE selection.mode IN ('digital', 'physical', 'both')
+            AND NOT EXISTS (SELECT 1 FROM @bypassSample bypass WHERE bypass.id = sku.id);
+
+        -- Merge the selected formats into the shared pending request for this design/vendor.
+        -- Approved requests remain historical. As with the
         -- Sample Request page's Request Physical Sample action, a request already ACCEPTED, SENT or
-        -- RECEIVED returns to ACCEPTED so the vendor ships the physical sample; REQUESTED and
-        -- REJECTED keep their status.
+        -- RECEIVED returns to ACCEPTED so the vendor ships the physical sample (also when the physical
+        -- quantity goes up); REQUESTED and REJECTED keep their status.
+        -- Manager Approval shows the pending request's current quantity, so an entered quantity
+        -- replaces it, higher or lower. Requests saved before quantity existed count as one.
         DECLARE @samplePhysicalUpgraded TABLE (
             designId VARCHAR(12) NOT NULL,
             vendor VARCHAR(5) NOT NULL,
             previousStatus VARCHAR(20) NULL,
-            nextStatus VARCHAR(20) NULL
+            nextStatus VARCHAR(20) NULL,
+            sampleRequestId INT NOT NULL,
+            addedPhoto BIT NOT NULL,
+            addedPhysical BIT NOT NULL,
+            quantityChanged BIT NOT NULL,
+            previousQuantity INT NULL,
+            quantity INT NULL
         );
 
+        -- (Previously compared the selected design ID with the INT request ID, which failed to convert.)
         UPDATE sampleRequest
-        SET physical = CASE
-                WHEN selected.id = sampleRequest.id THEN 1
-                ELSE 0
-            END
+        SET photo = CASE WHEN selected.photo = 1 THEN 1 ELSE sampleRequest.photo END,
+            physical = CASE WHEN selected.physical = 1 THEN 1 ELSE sampleRequest.physical END,
+            -- Quantity counts physical samples: a digital-only selection leaves it unchanged.
+            quantity = CASE WHEN selected.physical = 1
+                THEN COALESCE(selected.quantity, sampleRequest.quantity, 1)
+                ELSE sampleRequest.quantity END
         OUTPUT
             INSERTED.designId,
             INSERTED.vendor,
             latestStatus.[status],
             CASE
-                WHEN latestStatus.[status] IN ('ACCEPTED', 'SENT', 'RECEIVED') THEN 'ACCEPTED'
+                WHEN INSERTED.physical = 1
+                    AND (ISNULL(DELETED.physical, 0) = 0 OR INSERTED.quantity > ISNULL(DELETED.quantity, 1))
+                    AND latestStatus.[status] IN ('ACCEPTED', 'SENT', 'RECEIVED') THEN 'ACCEPTED'
                 ELSE latestStatus.[status]
-            END
-        INTO @samplePhysicalUpgraded (designId, vendor, previousStatus, nextStatus)
+            END,
+            INSERTED.id,
+            CASE WHEN ISNULL(DELETED.photo, 0) = 0 AND INSERTED.photo = 1 THEN 1 ELSE 0 END,
+            CASE WHEN ISNULL(DELETED.physical, 0) = 0 AND INSERTED.physical = 1 THEN 1 ELSE 0 END,
+            CASE WHEN DELETED.physical = 1 AND INSERTED.quantity <> ISNULL(DELETED.quantity, 1) THEN 1 ELSE 0 END,
+            CASE WHEN DELETED.physical = 1 THEN ISNULL(DELETED.quantity, 1) END,
+            INSERTED.quantity
+        INTO @samplePhysicalUpgraded
+            (designId, vendor, previousStatus, nextStatus, sampleRequestId, addedPhoto, addedPhysical,
+             quantityChanged, previousQuantity, quantity)
         FROM dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST sampleRequest
-        JOIN @physicalSamples selected
-            ON selected.id = sampleRequest.designId
-        OUTER APPLY (
-            SELECT TOP (1) newerRequest.createdAt
-            FROM dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST newerRequest
-            WHERE newerRequest.designId = sampleRequest.designId
-                AND (
-                    newerRequest.createdAt > sampleRequest.createdAt
-                    OR (
-                        newerRequest.createdAt = sampleRequest.createdAt
-                        AND newerRequest.id > sampleRequest.id
-                    )
-                )
-            ORDER BY newerRequest.createdAt, newerRequest.id
-        ) nextRequest
+        JOIN @sampleSelection selected
+            ON selected.designId = sampleRequest.designId
         OUTER APPLY (
             SELECT TOP (1) LTRIM(RTRIM(statusTimeline.[status])) AS [status]
             FROM dbo.OFFSHORE_DESIGN_STATUS_TIMELINE statusTimeline
-            WHERE statusTimeline.designId = sampleRequest.designId
+            WHERE statusTimeline.sampleRequestId = sampleRequest.id
                 AND statusTimeline.po IS NULL
                 AND statusTimeline.quoteRequest = 0
-                AND statusTimeline.createdAt >= sampleRequest.createdAt
-                AND (
-                    nextRequest.createdAt IS NULL
-                    OR statusTimeline.createdAt < nextRequest.createdAt
-                )
-            ORDER BY statusTimeline.id DESC, statusTimeline.createdAt DESC
+            ORDER BY statusTimeline.id DESC
         ) latestStatus
         WHERE sampleRequest.cancelledAt IS NULL
             AND sampleRequest.approvedAt IS NULL
-            --AND ISNULL(sampleRequest.physical, 0) = 0
+            AND ((selected.photo = 1 AND ISNULL(sampleRequest.photo, 0) = 0)
+                OR (selected.physical = 1 AND ISNULL(sampleRequest.physical, 0) = 0)
+                OR (selected.physical = 1 AND selected.quantity <> ISNULL(sampleRequest.quantity, 1)))
             AND ISNULL(latestStatus.[status], '') <> 'CANCELLED'
+            -- The physical selection is for this order, so only its vendors' requests are upgraded.
             AND EXISTS (
                 SELECT 1
                 FROM #offShoreSKUs sku
@@ -573,11 +698,14 @@ BEGIN
                     AND demand.po IS NULL
                     AND demand.[status] < 2
                     AND demand.orderType = @demandOrderType
+                JOIN dbo.DESIGN_ORDER_DTL detail
+                    ON detail.id = demand.id
+                    AND detail.orderId = @id
                 WHERE sku.id = sampleRequest.designId
             );
 
         INSERT INTO dbo.OFFSHORE_DESIGN_TIMELINE (
-            po, designId, quoteRequest, createdBy, messageType, [message]
+            po, designId, quoteRequest, createdBy, messageType, [message], sampleRequestId
         )
         SELECT
             NULL,
@@ -592,27 +720,40 @@ BEGIN
                     WHEN 'ACCEPTED' THEN 'Accepted'
                     ELSE 'Updated'
                 END,
-                ' - Physical Sample | ', @approvalActor,
+                ' - Sample Request | ', @approvalActor,
                 CHAR(13), CHAR(10),
-                'Physical sample added for ', upgraded.designId,
+                CASE
+                    WHEN upgraded.addedPhoto = 1 AND upgraded.addedPhysical = 1 THEN 'Digital and physical samples added for '
+                    WHEN upgraded.addedPhysical = 1 THEN 'Physical sample added for '
+                    WHEN upgraded.addedPhoto = 1 THEN 'Digital sample added for '
+                    ELSE 'Sample quantity changed for '
+                END, upgraded.designId,
                 ' from vendor ', upgraded.vendor, ' by ', @approvalActor,
                 CASE
-                    WHEN upgraded.previousStatus IN ('SENT', 'RECEIVED') THEN CONCAT(
+                    WHEN upgraded.addedPhysical = 1 THEN CONCAT('. Quantity: ', upgraded.quantity)
+                    WHEN upgraded.quantityChanged = 1 THEN CONCAT(
+                        '. Quantity changed from ', upgraded.previousQuantity, ' to ', upgraded.quantity
+                    )
+                END,
+                CASE
+                    WHEN upgraded.nextStatus = 'ACCEPTED' AND upgraded.previousStatus IN ('SENT', 'RECEIVED') THEN CONCAT(
                         CHAR(13), CHAR(10),
                         'Status moved back from ', upgraded.previousStatus,
-                        ' to ACCEPTED because a physical sample was requested during Manager Approval.'
+                        ' to ACCEPTED because the physical sample request changed during Manager Approval.'
                     )
                     ELSE ''
                 END
-            )
+            ),
+            upgraded.sampleRequestId
         FROM @samplePhysicalUpgraded upgraded;
 
         INSERT INTO dbo.OFFSHORE_DESIGN_STATUS_TIMELINE (
-            po, designId, quoteRequest, [status]
+            po, designId, quoteRequest, [status], sampleRequestId
         )
-        SELECT NULL, upgraded.designId, 0, upgraded.nextStatus
+        SELECT NULL, upgraded.designId, 0, upgraded.nextStatus, upgraded.sampleRequestId
         FROM @samplePhysicalUpgraded upgraded
-        WHERE upgraded.nextStatus IS NOT NULL;
+        WHERE upgraded.nextStatus IS NOT NULL
+            AND (upgraded.addedPhysical = 1 OR upgraded.nextStatus <> upgraded.previousStatus);
 
         IF EXISTS (
             SELECT 1
@@ -632,7 +773,8 @@ BEGIN
 
         DECLARE @sampleBypassed TABLE (
             designId VARCHAR(12) NOT NULL,
-            vendor VARCHAR(5) NOT NULL
+            vendor VARCHAR(5) NOT NULL,
+            sampleRequestId INT NOT NULL
         );
 
         -- If another order already opened the same design/vendor request, approve that request.
@@ -646,36 +788,18 @@ BEGIN
                 WHEN EXISTS (
                     SELECT 1
                     FROM dbo.OFFSHORE_DESIGN_STATUS_TIMELINE started
-                    WHERE started.designId = sampleRequest.designId
+                    WHERE started.sampleRequestId = sampleRequest.id
                         AND started.po IS NULL
                         AND started.quoteRequest = 0
-                        AND started.createdAt >= sampleRequest.createdAt
-                        AND (
-                            nextRequest.createdAt IS NULL
-                            OR started.createdAt < nextRequest.createdAt
-                        )
                         AND LTRIM(RTRIM(started.[status])) IN ('ACCEPTED', 'SENT', 'RECEIVED')
                 ) THEN 0
                 ELSE 1
             END
-        OUTPUT INSERTED.designId, INSERTED.vendor
-        INTO @sampleBypassed (designId, vendor)
+        OUTPUT INSERTED.designId, INSERTED.vendor, INSERTED.id
+        INTO @sampleBypassed (designId, vendor, sampleRequestId)
         FROM dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST sampleRequest
         JOIN (SELECT DISTINCT id FROM @bypassSample) selected
             ON selected.id = sampleRequest.designId
-        OUTER APPLY (
-            SELECT TOP (1) newerRequest.createdAt
-            FROM dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST newerRequest
-            WHERE newerRequest.designId = sampleRequest.designId
-                AND (
-                    newerRequest.createdAt > sampleRequest.createdAt
-                    OR (
-                        newerRequest.createdAt = sampleRequest.createdAt
-                        AND newerRequest.id > sampleRequest.id
-                    )
-                )
-            ORDER BY newerRequest.createdAt, newerRequest.id
-        ) nextRequest
         WHERE sampleRequest.approvedAt IS NULL
             AND sampleRequest.cancelledAt IS NULL
             AND NOT EXISTS (
@@ -683,9 +807,13 @@ BEGIN
                 FROM CRCDATA.dbo.PO11 purchaseHistory
                 WHERE LTRIM(RTRIM(purchaseHistory.ITEM_NUMB)) = LTRIM(RTRIM(sampleRequest.designId))
             )
+            -- The rush decision is for this order, so only its vendors' requests are bypassed.
             AND EXISTS (
                 SELECT 1
                 FROM dbo.DESIGN_ORDERS demand
+                JOIN dbo.DESIGN_ORDER_DTL detail
+                    ON detail.id = demand.id
+                    AND detail.orderId = @id
                 WHERE demand.design = sampleRequest.designId
                     AND demand.vendor = sampleRequest.vendor
                     AND demand.po IS NULL
@@ -706,8 +834,8 @@ BEGIN
             byPassed,
             designOrdersId
         )
-        OUTPUT INSERTED.designId, INSERTED.vendor
-        INTO @sampleBypassed (designId, vendor)
+        OUTPUT INSERTED.designId, INSERTED.vendor, INSERTED.id
+        INTO @sampleBypassed (designId, vendor, sampleRequestId)
         SELECT
             sku.id,
             'no-reply@levelwear.com',
@@ -718,18 +846,29 @@ BEGIN
             SYSDATETIME(),
             1,
             demand.id
-        FROM #offShoreSKUs sku
+        FROM (SELECT DISTINCT id FROM #offShoreSKUs) sku
         JOIN (SELECT DISTINCT id FROM @bypassSample) selected
             ON selected.id = sku.id
+        -- One row per vendor of this order's demand for the design (its newest demand row).
         CROSS APPLY (
-            SELECT TOP (1) activeDemand.id, activeDemand.vendor
-            FROM dbo.DESIGN_ORDERS activeDemand
-            WHERE activeDemand.design = sku.id
-                AND activeDemand.po IS NULL
-                AND activeDemand.[status] < 2
-                AND activeDemand.orderType = @demandOrderType
-                AND activeDemand.vendor IS NOT NULL
-            ORDER BY activeDemand.id DESC
+            SELECT orderDemand.id, orderDemand.vendor
+            FROM (
+                SELECT
+                    activeDemand.id,
+                    activeDemand.vendor,
+                    ROW_NUMBER() OVER (PARTITION BY activeDemand.vendor ORDER BY activeDemand.id DESC) AS rn
+                FROM dbo.DESIGN_ORDERS activeDemand
+                WHERE activeDemand.design = sku.id
+                    AND activeDemand.po IS NULL
+                    AND activeDemand.[status] < 2
+                    AND activeDemand.orderType = @demandOrderType
+                    AND activeDemand.vendor IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1 FROM dbo.DESIGN_ORDER_DTL detail
+                        WHERE detail.id = activeDemand.id AND detail.orderId = @id
+                    )
+            ) orderDemand
+            WHERE orderDemand.rn = 1
         ) demand
         WHERE (
                 @testData = 1
@@ -740,6 +879,8 @@ BEGIN
                     AND vendorUser.activeVendor = 1
                 )
             )
+            -- One non-cancelled request per design and vendor, matching
+            -- UX_OFFSHORE_DESIGN_SAMPLE_REQUEST_ACTIVE_BY_VENDOR.
             AND NOT EXISTS (
                 SELECT 1
                 FROM dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST existingRequest
@@ -749,22 +890,65 @@ BEGIN
                     AND existingRequest.cancelledAt IS NULL
             );
 
+        -- Each bypassed design must now be approved at this order's vendors. Checking the design alone
+        -- would accept another vendor's approval (for example 00000) once both can have requests.
         IF EXISTS (
             SELECT 1
-            FROM @bypassSample selected
+            FROM (SELECT DISTINCT id FROM @bypassSample) selected
             WHERE NOT EXISTS (
-                SELECT 1 FROM dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST sampleRequest
-                WHERE sampleRequest.designId = selected.id
-                    AND sampleRequest.cancelledAt IS NULL
-                    AND sampleRequest.approvedAt IS NOT NULL
-            )
+                    -- At least one of this order's vendors has an approved request for the design.
+                    SELECT 1
+                    FROM dbo.DESIGN_ORDERS demand
+                    JOIN dbo.DESIGN_ORDER_DTL detail
+                        ON detail.id = demand.id
+                        AND detail.orderId = @id
+                    JOIN dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST sampleRequest
+                        ON sampleRequest.designId = demand.design
+                        AND sampleRequest.vendor = demand.vendor
+                        AND sampleRequest.cancelledAt IS NULL
+                        AND sampleRequest.approvedAt IS NOT NULL
+                    WHERE demand.design = selected.id
+                        AND demand.po IS NULL
+                        AND demand.[status] < 2
+                        AND demand.orderType = @demandOrderType
+                )
+                OR EXISTS (
+                    -- No eligible vendor of this order is left without an approved request.
+                    SELECT 1
+                    FROM dbo.DESIGN_ORDERS demand
+                    JOIN dbo.DESIGN_ORDER_DTL detail
+                        ON detail.id = demand.id
+                        AND detail.orderId = @id
+                    WHERE demand.design = selected.id
+                        AND demand.po IS NULL
+                        AND demand.[status] < 2
+                        AND demand.orderType = @demandOrderType
+                        AND demand.vendor IS NOT NULL
+                        AND (
+                            @testData = 1
+                            OR EXISTS (
+                                SELECT 1
+                                FROM dbo.OFFSHORE_DESIGN_VENDOR_USER vendorUser
+                                WHERE vendorUser.VEND_NUMB = demand.vendor
+                                    AND vendorUser.activeVendor = 1
+                            )
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST sampleRequest
+                            WHERE sampleRequest.designId = demand.design
+                                AND sampleRequest.vendor = demand.vendor
+                                AND sampleRequest.cancelledAt IS NULL
+                                AND sampleRequest.approvedAt IS NOT NULL
+                        )
+                )
         )
         BEGIN
             ;THROW 50005, 'A selected Sample Request bypass could not be approved.', 1;
         END;
 
         INSERT INTO dbo.OFFSHORE_DESIGN_TIMELINE (
-            po, designId, quoteRequest, createdBy, messageType, [message]
+            po, designId, quoteRequest, createdBy, messageType, [message], sampleRequestId
         )
         SELECT
             NULL,
@@ -777,13 +961,14 @@ BEGIN
                 CHAR(13), CHAR(10),
                 @approvalActor, ' approved the Sample Request for ', bypassed.designId,
                 ' without a physical sample because the design requires rush processing.'
-            )
+            ),
+            bypassed.sampleRequestId
         FROM @sampleBypassed bypassed;
 
         INSERT INTO dbo.OFFSHORE_DESIGN_STATUS_TIMELINE (
-            po, designId, quoteRequest, [status]
+            po, designId, quoteRequest, [status], sampleRequestId
         )
-        SELECT NULL, bypassed.designId, 0, 'RECEIVED'
+        SELECT NULL, bypassed.designId, 0, 'RECEIVED', bypassed.sampleRequestId
         FROM @sampleBypassed bypassed;
 
         INSERT INTO dbo.ORDER_TIMELINE (id, orderId, [date], [type], comment, [user])
@@ -802,7 +987,10 @@ BEGIN
         DECLARE @sampleInserted TABLE (
             designId VARCHAR(12) NOT NULL,
             vendor VARCHAR(5) NOT NULL,
-            physical BIT NOT NULL
+            photo BIT NOT NULL,
+            physical BIT NOT NULL,
+            sampleRequestId INT NOT NULL,
+            quantity INT NULL
         )
 
         INSERT INTO dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST (
@@ -814,47 +1002,69 @@ BEGIN
             physical,
             eta,
             etd,
-            designOrdersId
-        ) 
-        OUTPUT 
+            designOrdersId,
+            quantity
+        )
+        OUTPUT
             INSERTED.designId,
             INSERTED.vendor,
-            INSERTED.physical
+            INSERTED.photo,
+            INSERTED.physical,
+            INSERTED.id,
+            INSERTED.quantity
         INTO @sampleInserted (
             designId,
             vendor,
-            physical
+            photo,
+            physical,
+            sampleRequestId,
+            quantity
         )
         SELECT 
             a.id,
             'no-reply@levelwear.com',
             designOrder.vendor,
             DATEADD(WEEK, 2, SYSDATETIME()),
-            1,
-            CASE 
-                WHEN EXISTS (
-                    SELECT 1
-                    FROM @physicalSamples ps
-                    WHERE ps.id = a.id
-                ) THEN 1 
-                ELSE 0
-            END,
+            COALESCE(selected.photo, 1),
+            COALESCE(selected.physical, 0),
             DATEADD(WEEK, 2, SYSDATETIME()),
             DATEADD(WEEk, 1, SYSDATETIME()),
-            designOrder.id
-        FROM #offShoreSKUs a
-        JOIN dbo.DESIGN_ORDERS designOrder
-            ON designOrder.design = a.id
-            AND designOrder.[status] < 2
-            AND designOrder.orderType = @demandOrderType
+            designOrder.id,
+            -- Physical sample count; NULL for digital-only, including automatic requests without a selection.
+            CASE WHEN selected.physical = 1 THEN COALESCE(selected.quantity, 1) END
+        -- One row per design and vendor of this order's demand (its newest demand row): the unique index
+        -- allows one non-cancelled request per design and vendor, and NOT EXISTS below cannot catch
+        -- duplicates produced by this same SELECT.
+        FROM (SELECT DISTINCT id FROM #offShoreSKUs) a
+        LEFT JOIN @sampleSelection selected ON selected.designId = a.id
+        CROSS APPLY (
+            SELECT orderDemand.id, orderDemand.vendor, orderDemand.po, orderDemand.[status]
+            FROM (
+                SELECT
+                    activeDemand.id,
+                    activeDemand.vendor,
+                    activeDemand.po,
+                    activeDemand.[status],
+                    ROW_NUMBER() OVER (PARTITION BY activeDemand.vendor ORDER BY activeDemand.id DESC) AS rn
+                FROM dbo.DESIGN_ORDERS activeDemand
+                WHERE activeDemand.design = a.id
+                    AND activeDemand.[status] < 2
+                    AND activeDemand.orderType = @demandOrderType
+                    AND activeDemand.po IS NULL
+                    AND activeDemand.vendor IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1 FROM dbo.DESIGN_ORDER_DTL detail
+                        WHERE detail.id = activeDemand.id AND detail.orderId = @id
+                    )
+            ) orderDemand
+            WHERE orderDemand.rn = 1
+        ) designOrder
         -- Production mode combines ORDER, IN_HOUSE and ORDER_BONUS for the vendor. Test mode uses
         -- only isolated TEST demand. The 10% safety amount does not apply to IN_HOUSE or TEST.
+        -- Test mode skips only the physical/quantity threshold; every other guard still applies.
         WHERE (
-            EXISTS (
-                SELECT 1
-                FROM @physicalSamples selectedPhysical
-                WHERE selectedPhysical.id = a.id
-            )
+            @testData = 1
+            OR selected.designId IS NOT NULL
             OR (
                 (
                     SELECT SUM(CASE
@@ -878,6 +1088,8 @@ BEGIN
                 )
             )
         )
+        -- One non-cancelled request per design and vendor, matching
+        -- UX_OFFSHORE_DESIGN_SAMPLE_REQUEST_ACTIVE_BY_VENDOR.
         AND NOT EXISTS (
             SELECT 1
             FROM dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST sr
@@ -917,7 +1129,8 @@ BEGIN
             quoteRequest,
             createdBy,
             messageType,
-            [message]
+            [message],
+            sampleRequestId
         ) 
         SELECT
             NULL,
@@ -929,42 +1142,99 @@ BEGIN
                 'Requested - Sample Request | ', @approvalActor,
                 CHAR(13), CHAR(10),
                 CASE
-                    WHEN a.physical = 1 THEN 'Photo & Physical '
+                    WHEN a.photo = 1 AND a.physical = 1 THEN 'Photo & Physical '
+                    WHEN a.physical = 1 THEN 'Physical '
                     ELSE 'Photo '
                 END,
-                'sample requested for ', a.designId, ' from vendor ', a.vendor, ' by ', @approvalActor
-            )
+                'sample requested for ', a.designId, ' from vendor ', a.vendor, ' by ', @approvalActor,
+                -- Quantity is the number of physical samples, so digital-only requests omit it.
+                CASE WHEN a.physical = 1 THEN CONCAT('. Quantity: ', a.quantity) END
+            ),
+            a.sampleRequestId
         FROM @sampleInserted a
 
         INSERT INTO dbo.OFFSHORE_DESIGN_STATUS_TIMELINE (
             po,
             designId,
             quoteRequest,
-            [status]
+            [status],
+            sampleRequestId
         ) 
         SELECT 
             NULL,
             a.designId,
             0,
-            'REQUESTED'
+            'REQUESTED',
+            a.sampleRequestId
         FROM @sampleInserted a
 
-        INSERT INTO dbo.ORDER_TIMELINE (
-            id, 
-            orderId,
-            [date],
-            [type],
-            comment,
-            [user]
-        ) 
-        SELECT 
-            NEWID(),
-            @id,
-            SYSDATETIME(),
-            2,
-            CONCAT('A Sample Request was created for design ', a.designId, ' for vendor ', a.vendor, ' by ', @approvalActor, '.'),
-            'no-reply@levelwear.com'
-        FROM @sampleInserted a;
+        -- INSERT INTO dbo.ORDER_TIMELINE (
+        --     id, 
+        --     orderId,
+        --     [date],
+        --     [type],
+        --     comment,
+        --     [user]
+        -- ) 
+        -- SELECT 
+        --     NEWID(),
+        --     @id,
+        --     SYSDATETIME(),
+        --     2,
+        --     CONCAT('A Sample Request was created for design ', a.designId, ' for vendor ', a.vendor, ' by ', @approvalActor, '.'),
+        --     'no-reply@levelwear.com'
+        -- FROM @sampleInserted a;
+
+        DECLARE @designList VARCHAR(MAX);
+        DECLARE @count INT;
+
+        SELECT
+            @count = COUNT(*)
+        FROM @sampleInserted;
+
+        -- Each design goes on its own indented line below the heading.
+        SELECT @designList = (
+            SELECT
+                CHAR(13) + CHAR(10) + CHAR(9) +
+                a.designId +
+                ' | Vendor: ' + a.vendor + ' | ' +
+                CASE
+                    WHEN a.photo = 1 AND a.physical = 1 THEN 'Photo & Physical'
+                    WHEN a.physical = 1 THEN 'Physical'
+                    ELSE 'Photo'
+                END +
+                CASE WHEN a.physical = 1 THEN ' | Quantity: ' + CAST(a.quantity AS VARCHAR(10)) ELSE '' END
+            FROM @sampleInserted a
+            FOR XML PATH(''), TYPE
+        ).value('.', 'VARCHAR(MAX)');
+
+        IF @count > 0
+        BEGIN
+            INSERT INTO dbo.ORDER_TIMELINE (
+                id,
+                orderId,
+                [date],
+                [type],
+                comment,
+                [user]
+            )
+            VALUES (
+                NEWID(),
+                @id,
+                SYSDATETIME(),
+                2,
+                CONCAT(
+                    CASE
+                        WHEN @count > 1 THEN 'Sample Requests were created for designs:'
+                        ELSE 'Sample Request was created for design:'
+                    END,
+                    @designList,
+                    CHAR(13), CHAR(10),
+                    'Created by: ', @approvalActor
+                ),
+                'no-reply@levelwear.com'
+            );
+        END;
 
         -- ====== Art Production Request ======
 
@@ -984,15 +1254,21 @@ BEGIN
             designId,
             id
         )
+        -- One row per design: UX_OFFSHORE_ART_PRODUCTION_REQUEST_ACTIVE allows a single open request,
+        -- and NOT EXISTS below cannot catch duplicates produced by this same SELECT (a design with
+        -- several methods in #offShoreSKUs, or several active demand rows).
         SELECT
             a.id,
-            a.method
+            MIN(a.method)
         FROM #offShoreSKUs a
-        JOIN dbo.DESIGN_ORDERS do
-            ON do.design = a.id
-            AND do.[status] < 2
-            AND do.orderType = @demandOrderType
-        WHERE (
+        WHERE EXISTS (
+            SELECT 1
+            FROM dbo.DESIGN_ORDERS do
+            WHERE do.design = a.id
+                AND do.[status] < 2
+                AND do.orderType = @demandOrderType
+        )
+        AND (
             NOT EXISTS (
                 SELECT 1 
                 FROM ORDER_DESIGNS_FILES odf
@@ -1013,6 +1289,7 @@ BEGIN
                 AND oapr.completedOn IS NULL
                 AND oapr.[status] <> 99
         )
+        GROUP BY a.id;
 
         INSERT INTO dbo.OFFSHORE_ART_PRODUCTION_TIMELINE (
             requestId,
@@ -1104,7 +1381,8 @@ BEGIN
 
         DECLARE @quoteInserted TABLE (
             designId VARCHAR(12) NOT NULL,
-            vendor VARCHAR(5) NOT NULL
+            vendor VARCHAR(5) NOT NULL,
+            quoteRequestId INT NOT NULL
         )
 
         INSERT INTO dbo.OFFSHORE_DESIGN_QUOTE_REQUEST (
@@ -1115,17 +1393,21 @@ BEGIN
         ) 
         OUTPUT 
             INSERTED.designId,
-            INSERTED.vendor
+            INSERTED.vendor,
+            INSERTED.quoteRequestId
         INTO @quoteInserted (
             designId,
-            vendor
+            vendor,
+            quoteRequestId
         )
         SELECT 
             designOrder.vendor,
             a.id,
             'no-reply@levelwear.com',
             designOrder.id
-        FROM #offShoreSKUs a
+        -- One row per design: #offShoreSKUs can list a design once per method, and NOT EXISTS below
+        -- cannot catch duplicates produced by this same SELECT.
+        FROM (SELECT DISTINCT id FROM #offShoreSKUs) a
         JOIN dbo.DESIGN_ORDERS designOrder
             ON designOrder.design = a.id
             AND designOrder.orderType = @demandOrderType
@@ -1169,7 +1451,8 @@ BEGIN
             quoteRequest,
             createdBy,
             messageType,
-            [message]
+            [message],
+            quoteRequestId
         )        
         SELECT 
             NULL,
@@ -1181,20 +1464,23 @@ BEGIN
                 'Requested - Quote Request | ', @approvalActor,
                 CHAR(13), CHAR(10),
                 'Quote requested for ', a.designId, ' from vendor ', a.vendor, ' by ', @approvalActor
-            )
+            ),
+            a.quoteRequestId
         FROM @quoteInserted A
 
         INSERT INTO dbo.OFFSHORE_DESIGN_STATUS_TIMELINE (
             po,
             designId,
             quoteRequest,
-            [status]
+            [status],
+            quoteRequestId
         )
         SELECT 
             NULL,
             a.designId,
             1,
-            'REQUESTED'
+            'REQUESTED',
+            a.quoteRequestId
         FROM @quoteInserted a
 
         INSERT INTO dbo.ORDER_TIMELINE (

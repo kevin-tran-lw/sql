@@ -81,6 +81,37 @@ BEGIN
             no style or size; garment allocations are left untouched.
         */
         DELETE fg42
+        OUTPUT
+            GETDATE(),
+            DELETED.orderNumb, 
+            DELETED.lineid, 
+            DELETED.item_numb, 
+            DELETED.itemNumberNoCountry, 
+            DELETED.allocQty, 
+            DELETED.allocDate, 
+            DELETED.dateWanted, 
+            DELETED.stylenum, 
+            DELETED.colorcode, 
+            DELETED.sizeAbbr, 
+            DELETED.country, 
+            DELETED.allocCountry, 
+            DELETED.po_numb
+        INTO CRCDATA.DBO.fg42_newpending_history (
+            transaction_date, 
+            orderNumb,
+            lineid, 
+            item_numb, 
+            itemNumberNoCountry, 
+            allocQty, 
+            allocDate, 
+            dateWanted, 
+            stylenum, 
+            colorcode, 
+            sizeAbbr, 
+            country, 
+            allocCountry, 
+            po_numb
+        )
         FROM CRCDATA..FG42_NewPending fg42
         JOIN dbo.ORDER_HDR hdr
             ON hdr.numb = fg42.orderNumb

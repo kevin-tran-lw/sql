@@ -483,11 +483,42 @@ BEGIN
         DESIGN_DESC
     )
     SELECT DISTINCT
-        LTRIM(RTRIM(dp.designId)),
-        LTRIM(RTRIM(dp.designId))
+        CASE 
+            WHEN LTRIM(RTRIM(od.variation)) = 'CC' THEN dp.designId
+            WHEN LEN(LTRIM(RTRIM(od.variation))) = 2 THEN CONCAT(dp.designId, '-', od.variation)
+            ELSE dp.designId 
+        END AS DESIGN_ID,
+        CASE  
+            WHEN [desc].id IS NOT NULL THEN LEFT(LTRIM([desc].cName), 30)
+            ELSE dp.designId
+        END
     FROM @designPrices dp
+    JOIN ORDER_DESIGNS od
+        ON od.id = dp.designId
+    OUTER APPLY (
+        SELECT TOP (1)
+            hdr.id,
+            hdr.customerName AS cName
+        FROM dbo.DESIGN_ORDERS demand
+        JOIN dbo.DESIGN_ORDER_DTL dod
+            ON dod.id = demand.id
+        JOIN dbo.ORDER_HDR hdr
+            ON hdr.id = dod.orderId
+        WHERE demand.design = dp.designId
+            AND demand.vendor = @vendor
+            AND demand.po IS NULL
+            AND demand.[status] < 2
+        ORDER BY hdr.id DESC, demand.id DESC
+    ) [desc]
     LEFT JOIN CRCDATA.dbo.kz52 kz
-        ON LTRIM(RTRIM(dp.designId)) = LTRIM(RTRIM(kz.design_id))
+    ON LTRIM(RTRIM(kz.design_id)) =
+        CASE
+            WHEN LTRIM(RTRIM(od.variation)) = 'CC'
+                THEN LTRIM(RTRIM(dp.designId))
+            WHEN LEN(LTRIM(RTRIM(od.variation))) = 2
+                THEN CONCAT(dp.designId, '-', od.variation)
+            ELSE LTRIM(RTRIM(dp.designId))
+        END
     WHERE dp.designId IS NOT NULL
         AND kz.design_id IS NULL
 
@@ -530,8 +561,16 @@ BEGIN
         IMPRESSIONS
     )
     SELECT DISTINCT
-        dp.designId,                                            -- [DESIGN_ID]
-        od.variation,                                           -- [VARIATION_CODE]
+        CASE
+            WHEN LTRIM(RTRIM(od.variation)) = 'CC' THEN dp.designId
+            WHEN LEN(LTRIM(RTRIM(od.variation))) = 2 THEN CONCAT(dp.designId, '-', od.variation)
+            ELSE dp.designId
+        END AS DESIGN_ID,                                       -- [DESIGN_ID]
+        CASE
+            WHEN LTRIM(RTRIM(od.variation)) = 'CC' THEN '000'
+            WHEN LEN(LTRIM(RTRIM(od.variation))) = 2 THEN '000'
+            ELSE od.variation
+        END AS VARIATION_CODE,                                  -- [VARIATION_CODE]
         '' as variation_desc,                                   -- [VARIATION_DESC]
         CASE
             WHEN od.method IN ('EMBS', 'HDLC', 'HDLQ', 'HDLP', 'HDLS', 'HDLT', 'EMBD', 'CORK', 'EMBM', 'EMFS', 'HDLB', 'EMFL', 'HDLN') THEN '00002' -- Embroidery
@@ -540,7 +579,7 @@ BEGIN
         END AS process_code,                                    -- [PROCESS_CODE] (default: Print)
         '' as image_loc_code,                                   -- [IMAGE_LOC_CODE]
         '',                                                     -- [NUM_OF_COLORS]
-        od.royaltyCode,                                          -- [ROYALTY_CODE]
+        ISNULL(od.royaltyCode, ''),                                                -- [ROYALTY_CODE]
         '',                                                     -- [ART_NUM]
         '',                                                     -- [FILE_NUM]
         '',                                                     -- [SAMPLE_NUM]
@@ -570,23 +609,29 @@ BEGIN
         '',                                                     -- [GARMENT_TYPE]
         ''                                                      -- [IMPRESSIONS]
     FROM @designPrices dp
-    CROSS APPLY (
-        SELECT TOP 1 o.variation, o.method, o.royaltyCode
+    OUTER APPLY (
+        SELECT TOP 1 
+            o.variation, 
+            o.method, 
+            o.royaltyCode
         FROM dbo.ORDER_DESIGNS o
         WHERE o.id = dp.designId
-        ORDER BY
-            CASE
-                WHEN LTRIM(RTRIM(o.variation)) = '01'  THEN 0
-                WHEN LTRIM(RTRIM(o.variation)) = '001' THEN 1
-                WHEN TRY_CAST(o.variation AS INT) IS NOT NULL THEN 2
-                ELSE 3
-            END,
-            TRY_CAST(o.variation AS INT) DESC,
-            o.variation DESC
     ) od
     LEFT JOIN CRCDATA.dbo.kz53 kz1
-        ON dp.designId = kz1.DESIGN_ID
-        AND od.variation = kz1.VARIATION_CODE
+        ON kz1.DESIGN_ID =
+            CASE
+                WHEN LTRIM(RTRIM(od.variation)) = 'CC'
+                    THEN dp.designId
+                WHEN LEN(LTRIM(RTRIM(od.variation))) = 2
+                    THEN CONCAT(dp.designId, '-', od.variation)
+                ELSE dp.designId
+            END
+        AND kz1.VARIATION_CODE =
+            CASE
+                WHEN LTRIM(RTRIM(od.variation)) = 'CC' THEN '000'
+                WHEN LEN(LTRIM(RTRIM(od.variation))) = 2 THEN '000'
+                ELSE od.variation
+            END
     LEFT JOIN CRCDATA.dbo.kz53 kz2
         ON CRCDATA.dbo.fnDesignGetOtherId(dp.designId) = kz2.design_id
         AND kz2.variation_code = '000'
