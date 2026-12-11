@@ -1,5 +1,7 @@
-SELECT * FROM OFFSHORE_DESIGN_ORDER_HDR ORDER BY PO DESC;
-SELECT * FROM OFFSHORE_DESIGN_ORDER_DTL ORDER BY PO DESC;
+SELECT * FROM OFFSHORE_DESIGN_ORDER_HDR where po = '044638' ORDER BY createdAt DESC;
+SELECT * FROM OFFSHORE_DESIGN_ORDER_DTL where po = '044638' ORDER BY PO DESC;
+SELECT * FROM CRCDATA.DBO.PO11 WHERE PO_NUMB = '044638';
+SELECT * FROM CRCDATA.DBO.PO10 WHERE PO_NUMB = '044638';
 SELECT * FROM OFFSHORE_DESIGN_SAMPLE_REQUEST WHERE designId = 'EMBS19069005 ' ORDER BY createdAt DESC;
 SELECT * from DESIGN_ORDERS ORDER BY ID DESC;
 SELECT * FROM DESIGN_ORDER_STATUS;
@@ -41,60 +43,44 @@ SELECT TOP 1 * FROM CRCDATA.DBO.PO10 WHERE PO_NUMB = '044283'
 SELECT  * FROM CRCDATA.DBO.PO11 WHERE ITEM_NUMB = 'CHEL10973001 '
 SELECT  * FROM CRCDATA.DBO.PO11 WHERE PO_NUMB = '044369'
 SELECT * FROM crcdata..dashboard_user a  WHERE a.email = 'vivian.leung@levelwear.com'
-
-SELECT * FROM CRCDATA.DBO.PO11 WHERE ITEM_NUMB = 'SILA05874001' AND PO_NUMB = '044387'
-
-INSERT INTO OFFSHORE_DESIGN_STATUS_TIMELINE (po, [status]) VALUES ('044398', 'RECEIVED')
-
-SELECT * FROM  OFFSHORE_DESIGN_STATUS_TIMELINE;
-
-
--- BEGIN TRANSACTION;
-
--- SELECT a.[status], qr.[status], *
--- FROM OFFSHORE_DESIGN_QUOTE_REQUEST qr
--- OUTER APPLY (
---     SELECT TOP 1 tl.[status]
---     FROM OFFSHORE_DESIGN_STATUS_TIMELINE tl
---     WHERE tl.designId = qr.designId 
---         AND tl.quoteRequestId = qr.quoteRequestId
---     ORDER BY id DESC, createdAt DESC
--- ) a
--- WHERE qr.designId = 'PZAAZ0300008' AND vendor = '00000'
--- ORDER BY createdAt DESC;
-
--- INSERT INTO OFFSHORE_DESIGN_STATUS_TIMELINE (
---     designId, 
---     quoteRequest, 
---     [status], 
---     quoteRequestId
--- )
--- SELECT 
---     qr.designId,
---     1,
---     'CANCELLED',
---     qr.quoteRequestId
--- FROM OFFSHORE_DESIGN_QUOTE_REQUEST qr
--- OUTER APPLY (
---     SELECT TOP 1 tl.[status]
---     FROM OFFSHORE_DESIGN_STATUS_TIMELINE tl
---     WHERE tl.designId = qr.designId 
---         AND tl.quoteRequestId = qr.quoteRequestId
---     ORDER BY id DESC, createdAt DESC
--- ) a
--- WHERE qr.designId = 'PZAAZ0300008' AND vendor = '00000' AND qr.[status] = 99 AND a.[status] IS NULL
-
--- SELECT a.[status], qr.[status], *
--- FROM OFFSHORE_DESIGN_QUOTE_REQUEST qr
--- OUTER APPLY (
---     SELECT TOP 1 tl.[status]
---     FROM OFFSHORE_DESIGN_STATUS_TIMELINE tl
---     WHERE tl.designId = qr.designId 
---         AND tl.quoteRequestId = qr.quoteRequestId
---     ORDER BY id DESC, createdAt DESC
--- ) a
--- WHERE qr.designId = 'PZAAZ0300008' AND vendor = '00000'
--- ORDER BY createdAt DESC;
-
--- ROLLBACK;
     
+SELECT view_design_order, view_design_sample, approve_quote, create_design_order, create_design_sample, * 
+FROM CRCDATA..DASHBOARD_USER WHERE email = 'kevin.tran@levelwear.com'
+
+SELECT view_design_order, view_design_sample, approve_quote, create_design_order, create_design_sample, * 
+FROM CRCDATA..DASHBOARD_USER WHERE email = 'nancy.hao@levelwear.com'
+
+-- SELECT view_design_order, view_design_sample, approve_quote, create_design_order, create_design_sample,* 
+-- FROM CRCDATA..DASHBOARD_USER WHERE email = 'vivian.leung@levelwear.com'
+
+-- SELECT view_design_order, view_design_sample, approve_quote, create_design_order, create_design_sample, * 
+-- FROM CRCDATA..DASHBOARD_USER WHERE email = 'tderooy@levelwear.com'
+
+-- SELECT view_design_order, view_design_sample, approve_quote, create_design_order,create_design_sample, * 
+-- FROM CRCDATA..DASHBOARD_USER WHERE email = 'djarzylo@levelwear.com'
+
+-- UPDATE a 
+-- SET a.view_design_order = 1, a.view_design_sample = 1, a.approve_quote = 1, a.create_design_order = 1, a.create_design_sample = 1
+-- FROM crcdata..DASHBOARD_USER a 
+-- WHERE a.email = 'kevin.tran@levelwear.com'
+
+UPDATE a 
+SET a.view_design_order = 1, a.view_design_sample = 1, a.approve_quote = 1, a.create_design_order = 1, a.create_design_sample = 1
+FROM crcdata..DASHBOARD_USER a 
+WHERE a.email = 'nancy.hao@levelwear.com'
+
+-- UPDATE a 
+-- SET a.view_design_order = 1, a.view_design_sample = 1, a.approve_quote = 1, a.create_design_order = 0, a.create_design_sample = 0
+-- FROM crcdata..DASHBOARD_USER a 
+-- WHERE a.email = 'vivian.leung@levelwear.com'
+
+-- UPDATE a 
+-- SET a.view_design_order = 1, a.view_design_sample = 1, a.approve_quote = 0, a.create_design_order = 1, a.create_design_sample = 1
+-- FROM crcdata..DASHBOARD_USER a 
+-- WHERE a.email = 'tderooy@levelwear.com'
+
+-- UPDATE a 
+-- SET a.view_design_order = 1, a.view_design_sample = 1, a.approve_quote = 0, a.create_design_order = 1, a.create_design_sample = 1
+-- FROM crcdata..DASHBOARD_USER a 
+-- WHERE a.email = 'djarzylo@levelwear.com'
+

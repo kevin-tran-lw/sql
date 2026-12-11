@@ -7,7 +7,7 @@ BEGIN
     	Author: Kevin Tran
         Purpose:
             Fills the caller's #offShoreSKUs with the Offshore designs on one customer order: the
-            normalized (parent) design ID, treatment method, garment quantity, and suggested vendor.
+            design ID (the design's own ID, not its parent's), treatment method, garment quantity, and suggested vendor.
 
             Shared by CheckOffShoreDesignOrder3, which turns these rows into Offshore demand, and the
             Manager's Approval Order Bonus dialog, which lists them before approval. The caller must
@@ -28,7 +28,7 @@ BEGIN
             method
         )
         SELECT
-            ISNULL(d.parentId, c.designId),
+            c.designId,
             SUM(f.quantity),
             d.method
         FROM dbo.ORDER_DTL b
@@ -50,7 +50,7 @@ BEGIN
             )
             AND e.vend_numb IS NOT NULL
         GROUP BY
-            ISNULL(d.parentId, c.designId),
+            c.designId,
             d.method
 
         /* 
@@ -61,7 +61,7 @@ BEGIN
         FROM #offShoreSKUs a
         JOIN (
             SELECT DISTINCT 
-                ISNULL(d.parentId, c.designID) id, 
+                c.designId id, 
                 SUM(f.quantity) qty
             FROM ORDER_DTL b
             JOIN CurrLicLongSkus_DECORATION c 
@@ -82,7 +82,7 @@ BEGIN
                     WHERE allocated.id = c.designId
                 )
                 AND e.vend_numb IS NOT NULL
-            GROUP BY ISNULL(d.parentId, c.designId)
+            GROUP BY c.designId
         ) b ON a.id = b.id;
 
         -- Insert each CurrLic-inherited design that is missing from #offShoreSKUs, using the total garment quantity associated with that design.
@@ -92,7 +92,7 @@ BEGIN
             method
         )
         SELECT DISTINCT 
-            ISNULL(d.parentId, c.designId), 
+            c.designId, 
             SUM(f.quantity), 
             d.method
         FROM ORDER_DTL b
@@ -108,7 +108,7 @@ BEGIN
         JOIN ORDER_DTL_SIZE f
             ON f.lineId = b.id
         LEFT JOIN #offShoreSKUs g 
-            ON g.id = ISNULL(d.parentId, c.designId)
+            ON g.id = c.designId
         WHERE b.orderID = @id 
             AND g.id IS NULL 
             AND NOT EXISTS (
@@ -118,7 +118,7 @@ BEGIN
             )
             AND e.vend_numb IS NOT NULL
         GROUP BY 
-            ISNULL(d.parentId, c.designId), 
+            c.designId, 
             d.method
         
         -- Adds garment quantities from INSTOCK_DECORATION to matching designs already present in #offShoreSKUs.
@@ -126,7 +126,7 @@ BEGIN
         FROM #offShoreSKUs a
         JOIN (
             SELECT DISTINCT 
-                ISNULL(d.parentId, c.designId) id,
+                c.designId id,
                 SUM(f.quantity) qty
             FROM ORDER_DTL b
             JOIN INSTOCK_DECORATION c 
@@ -147,7 +147,7 @@ BEGIN
                     WHERE allocated.id = c.designId
                 )
                 AND e.vend_numb IS NOT NULL
-            GROUP BY ISNULL(d.parentId, c.designId)
+            GROUP BY c.designId
         ) b ON b.id = a.id;
 
 
@@ -158,7 +158,7 @@ BEGIN
             method
         )
         SELECT DISTINCT
-            ISNULL(d.parentid, c.designId), 
+            c.designId, 
             SUM(f.quantity),
             d.method
         FROM ORDER_DTL b
@@ -174,7 +174,7 @@ BEGIN
         JOIN ORDER_DTL_SIZE f
             ON f.lineId = b.id
         LEFT JOIN #offShoreSKUs g
-            ON g.id = ISNULL(d.parentId, c.designId)
+            ON g.id = c.designId
         WHERE b.orderID = @id 
             AND g.id IS NULL 
             AND NOT EXISTS (
@@ -184,7 +184,7 @@ BEGIN
             )
             AND e.vend_numb IS NOT NULL
         GROUP BY 
-            ISNULL(d.parentId, c.designId), 
+            c.designId, 
             d.method
 
         -- Disabled: removing every drop-ship design here dropped designs the user left unticked in
