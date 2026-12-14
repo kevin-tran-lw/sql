@@ -807,7 +807,8 @@ BEGIN
             partnerId VARCHAR(12) NOT NULL,
             vendor VARCHAR(5) NOT NULL,
             groupedBy NVARCHAR(200) NOT NULL,
-            groupQuantity INT NOT NULL
+            groupQuantity INT NOT NULL,
+            alreadyGrouped BIT NOT NULL DEFAULT 0
         );
 
         IF @moqGroups IS NOT NULL
@@ -901,20 +902,30 @@ BEGIN
             IF EXISTS (SELECT 1 FROM @moqPairs WHERE vendor IS NULL)
                 THROW 50033, 'The design being grouped must have active Offshore demand on this order with one vendor.', 1;
 
+            -- A pair that is already linked to each other is accepted, so a retried approval does not fail on groups
+            -- an earlier attempt committed. A link to a different design, or a groupedPo, is still refused.
             IF EXISTS (
                 SELECT 1
                 FROM @moqDemand demand
+                JOIN (
+                    SELECT designId, partnerId AS counterpart FROM @moqPairs
+                    UNION ALL
+                    SELECT partnerId, designId FROM @moqPairs
+                ) requested ON requested.designId = demand.designId
                 WHERE demand.groupedPo IS NOT NULL
-                    OR EXISTS (
-                        SELECT 1
-                        FROM dbo.DESIGN_ORDERS linked WITH (UPDLOCK, HOLDLOCK)
-                        WHERE linked.design = demand.groupedDesign
-                            AND linked.vendor = demand.vendor
-                            AND linked.groupedDesign = demand.designId
-                            AND linked.po IS NULL
-                            AND linked.[status] < 2
-                            AND ((@demandOrderType = 1 AND linked.orderType IN (1, 2, 3))
-                                OR (@demandOrderType = 4 AND linked.orderType = 4))
+                    OR (
+                        demand.groupedDesign <> requested.counterpart
+                        AND EXISTS (
+                            SELECT 1
+                            FROM dbo.DESIGN_ORDERS linked WITH (UPDLOCK, HOLDLOCK)
+                            WHERE linked.design = demand.groupedDesign
+                                AND linked.vendor = demand.vendor
+                                AND linked.groupedDesign = demand.designId
+                                AND linked.po IS NULL
+                                AND linked.[status] < 2
+                                AND ((@demandOrderType = 1 AND linked.orderType IN (1, 2, 3))
+                                    OR (@demandOrderType = 4 AND linked.orderType = 4))
+                        )
                     )
             )
                 THROW 50034, 'A design already in an MOQ group or waiting on a grouped PO cannot be grouped again.', 1;
@@ -951,8 +962,17 @@ BEGIN
             )
                 THROW 50036, 'Both designs in an MOQ group must have the same Offshore treatment.', 1;
 
-            INSERT INTO @moqMembers (designId, partnerId, vendor, groupedBy, groupQuantity)
-            SELECT direction.designId, direction.partnerId, pair.vendor, pair.groupedBy, totals.groupQuantity
+            INSERT INTO @moqMembers (designId, partnerId, vendor, groupedBy, groupQuantity, alreadyGrouped)
+            SELECT direction.designId, direction.partnerId, pair.vendor, pair.groupedBy, totals.groupQuantity,
+                CASE WHEN NOT EXISTS (
+                    SELECT 1
+                    FROM @moqDemand linkedDemand
+                    WHERE linkedDemand.vendor = pair.vendor
+                        AND ((linkedDemand.designId = direction.designId
+                                AND COALESCE(linkedDemand.groupedDesign, '') <> direction.partnerId)
+                            OR (linkedDemand.designId = direction.partnerId
+                                AND COALESCE(linkedDemand.groupedDesign, '') <> direction.designId))
+                ) THEN 1 ELSE 0 END
             FROM @moqPairs pair
             CROSS APPLY (
                 SELECT SUM(CASE WHEN demand.orderType IN (2, 4) THEN demand.quantity
@@ -976,7 +996,8 @@ BEGIN
             SELECT
                 NULL, member.designId, 0, member.groupedBy, 'SYSTEM',
                 CONCAT('Grouped with ', RTRIM(member.partnerId), ' for MOQ by ', @approvalActor)
-            FROM @moqMembers member;
+            FROM @moqMembers member
+            WHERE member.alreadyGrouped = 0;
         END;
 
         -- Pairs grouped by an earlier approval count as one for the Sample Request check too. A design on this
