@@ -1,3 +1,14 @@
+-- Deploy this file before RequestSampleQuote.sql when adding sample quantity.
+IF COL_LENGTH('dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST', 'quantity') IS NULL
+BEGIN
+    ALTER TABLE dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST ADD
+        -- Number of physical samples; NULL when the request is not physical. The application
+        -- and procedures set it whenever they set physical = 1 (no default or trigger).
+        quantity INT NULL
+            CONSTRAINT CK_OFFSHORE_DESIGN_SAMPLE_REQUEST_quantity CHECK (quantity BETWEEN 1 AND 25);
+END;
+GO
+
 CREATE OR ALTER PROCEDURE dbo.CheckOffShoreDesignOrder3
     @id NVARCHAR(40),
     @allocated dbo.design READONLY,
@@ -16,7 +27,9 @@ CREATE OR ALTER PROCEDURE dbo.CheckOffShoreDesignOrder3
     -- THIS IS A TEST ONLY BIT FOR CREATING TEST DATA, DEFAULT 0 WILL RUN THE SP AS NORMAL
     @testData BIT = 0,
     -- Optional JSON object mapping design IDs to {type, quantity}. Legacy format strings default to one.
-    @sampleRequests NVARCHAR(MAX) = NULL
+    @sampleRequests NVARCHAR(MAX) = NULL,
+    -- Newly depleted waiting designs as JSON. Read only after committing the outer transaction.
+    @lostGroupedDemand NVARCHAR(MAX) = NULL OUTPUT
 AS
 BEGIN
     /*
@@ -53,7 +66,23 @@ BEGIN
     SET @orderIncludesOFT = 0;
 
     DECLARE @approvalActor NVARCHAR(200) = COALESCE(NULLIF(LTRIM(RTRIM(@approvedBy)), ''), 'System');
-    DECLARE @demandOrderType INT = CASE WHEN @testData = 1 THEN 4 ELSE 1 END;
+    -- A pre-production order has an open pre-production request (the order page's PP flag). Its Offshore
+    -- designs only need a pre-production Sample Request, so their demand is PRE_PRODUCTION (orderType 5):
+    -- it never merges with ORDER demand, never reaches a PO, and is retired when the sample is approved
+    -- or cancelled. Test data keeps its isolated TEST type.
+    DECLARE @preProduction BIT = CASE
+        WHEN @testData = 0 AND EXISTS (
+            SELECT 1
+            FROM dbo.ORDER_PRE_PROD_HDR preProdHeader
+            JOIN dbo.ORDER_PRE_PROD_DTL preProdLine
+                ON preProdLine.orderId = preProdHeader.orderId
+                AND preProdLine.token = preProdHeader.token
+            WHERE preProdHeader.orderId = @id
+                AND preProdHeader.closedOn IS NULL
+        ) THEN 1
+        ELSE 0
+    END;
+    DECLARE @demandOrderType INT = CASE WHEN @testData = 1 THEN 4 WHEN @preProduction = 1 THEN 5 ELSE 1 END;
 
     BEGIN TRY
 
@@ -94,6 +123,93 @@ BEGIN
             AND do.[status] <> 99
         );
 
+        -- Pre-production guards (errors 50020-50029 are shown to the manager as written).
+        IF @preProduction = 1 AND EXISTS (SELECT 1 FROM #offShoreSKUs)
+        BEGIN
+            -- Every unit on the order must be pre-production; a mixed order would lose real demand.
+            IF EXISTS (
+                SELECT 1
+                FROM dbo.ORDER_DTL line
+                JOIN dbo.ORDER_DTL_SIZE size
+                    ON size.lineId = line.id
+                OUTER APPLY (
+                    SELECT SUM(preProdLine.quantity) AS quantity
+                    FROM dbo.ORDER_PRE_PROD_DTL preProdLine
+                    JOIN dbo.ORDER_PRE_PROD_HDR preProdHeader
+                        ON preProdHeader.orderId = preProdLine.orderId
+                        AND preProdHeader.token = preProdLine.token
+                        AND preProdHeader.closedOn IS NULL
+                    WHERE preProdLine.orderId = @id
+                        AND preProdLine.lineId = line.id
+                        AND preProdLine.abbr = size.abbr
+                ) preProd
+                WHERE line.orderID = @id
+                    AND size.quantity > ISNULL(preProd.quantity, 0)
+            )
+                THROW 50021, 'This order mixes pre-production and regular items. An order with Offshore designs must be entirely pre-production or entirely regular before it can be approved.', 1;
+
+            IF EXISTS (SELECT 1 FROM @bypassSample)
+                THROW 50024, 'Rush Sample Request bypass is not available for pre-production designs.', 1;
+
+            IF @applyBonus = 1 AND EXISTS (SELECT 1 FROM @bonus WHERE quantity > 0)
+                THROW 50025, 'Order Bonus is not available on pre-production orders.', 1;
+
+            -- Without an active vendor no Sample Request can be created, and the order could never finish.
+            IF EXISTS (
+                SELECT 1
+                FROM #offShoreSKUs sku
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM dbo.OFFSHORE_DESIGN_VENDOR_USER vendorUser
+                    WHERE vendorUser.VEND_NUMB = sku.vendor
+                        AND vendorUser.activeVendor = 1
+                )
+            )
+                THROW 50026, 'A pre-production design has no active Offshore vendor, so its Sample Request cannot be created.', 1;
+
+            -- One Sample Request per design and vendor: only this order's own pre-production request may
+            -- exist (for example after a return to Manager''s Approval). Any other request blocks approval.
+            IF EXISTS (
+                SELECT 1
+                FROM #offShoreSKUs sku
+                JOIN dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST existingRequest
+                    ON existingRequest.designId = sku.id
+                    AND existingRequest.vendor = sku.vendor
+                    AND existingRequest.cancelledAt IS NULL
+                WHERE NOT (
+                    existingRequest.preProduction = 1
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM dbo.DESIGN_ORDER_DTL linkedDetail
+                        WHERE linkedDetail.id = existingRequest.designOrdersId
+                            AND linkedDetail.orderId <> @id
+                    )
+                )
+            )
+                THROW 50022, 'A pre-production design already has a Sample Request with its vendor. Cancel or complete that request before approving this pre-production order.', 1;
+
+            -- Pre-production designs rarely reach the automatic threshold, so each needs a selection
+            -- unless this order already created its request.
+            IF EXISTS (
+                SELECT 1
+                FROM (SELECT DISTINCT id, vendor FROM #offShoreSKUs) sku
+                WHERE NOT EXISTS (
+                        SELECT 1
+                        FROM OPENJSON(@sampleRequests) requested
+                        WHERE requested.[key] COLLATE DATABASE_DEFAULT = UPPER(RTRIM(sku.id))
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM dbo.OFFSHORE_DESIGN_SAMPLE_REQUEST ownRequest
+                        WHERE ownRequest.designId = sku.id
+                            AND ownRequest.vendor = sku.vendor
+                            AND ownRequest.cancelledAt IS NULL
+                            AND ownRequest.preProduction = 1
+                    )
+            )
+                THROW 50023, 'Every pre-production design needs a Sample Request selected in Manager''s Approval.', 1;
+        END;
+
 
         BEGIN TRANSACTION;
         /*
@@ -104,11 +220,12 @@ BEGIN
             2. Update existing DESIGN_ORDER_DTL rows to reflect this order's current quantity.
             3. Subtract demand for designs that have since been removed from this order.
             4. Delete DESIGN_ORDER_DTL rows for designs removed from this order.
-            5. Delete active DESIGN_ORDERS records with no remaining demand.
+            5. Delete ungrouped active DESIGN_ORDERS records with no remaining demand.
             6. Insert missing active DESIGN_ORDERS records for newly added designs.
             7. Insert missing DESIGN_ORDER_DTL rows linking this order to its Design Orders.
             7a. Sync this order's ORDER_BONUS (orderType 3) demand and detail rows.
-            7b. Re-link orphaned live Quote Requests to this order's re-created Design Order.
+            7b. Reconcile zero demand for MOQ groups after both demand types are synced.
+            7c. Re-link orphaned live requests to this order's re-created Design Order.
             8. Insert required Sample Requests and capture inserted rows.
             9. Insert Sample Request timeline/status records.
             10. Insert Art Production Requests for designs missing production files.
@@ -120,7 +237,8 @@ BEGIN
             designId VARCHAR(12),
             quantityDifference INT,
             previousQuantity INT,
-            newQuantity INT
+            newQuantity INT,
+            depletedDemandId INT
         )
 
         UPDATE do
@@ -130,12 +248,14 @@ BEGIN
             INSERTED.design,
             a.quantity - ISNULL(dod.quantity, 0),
             ISNULL(dod.quantity, 0),
-            a.quantity
+            a.quantity,
+            CASE WHEN DELETED.quantity > 0 AND INSERTED.quantity <= 0 THEN INSERTED.id END
         INTO @adjusted (
             designId,
             quantityDifference,
             previousQuantity,
-            newQuantity
+            newQuantity,
+            depletedDemandId
         )
         FROM #offShoreSKUs a
         JOIN DESIGN_ORDERS do
@@ -176,9 +296,13 @@ BEGIN
         FROM @adjusted a
         WHERE a.previousQuantity <> a.newQuantity;
 
+        DECLARE @removedOrderDemand TABLE (depletedDemandId INT);
+
         -- Updates the Design Order quantity to remove any Designs that have since been removed entirely from an order.
         UPDATE do
         SET do.quantity = do.quantity - dod.quantity
+        OUTPUT CASE WHEN DELETED.quantity > 0 AND INSERTED.quantity <= 0 THEN INSERTED.id END
+        INTO @removedOrderDemand (depletedDemandId)
         FROM DESIGN_ORDERS do
         JOIN DESIGN_ORDER_DTL dod
             ON dod.id = do.id
@@ -205,11 +329,13 @@ BEGIN
                 WHERE sku.id = do.design
             );
         
-        -- Removes active Design Order records that no longer have any demand.
+        -- Grouped rows remain until the ORDER_BONUS sync can account for any new demand.
         DELETE FROM DESIGN_ORDERS
         WHERE [status] < 2
             AND orderType = @demandOrderType
-            AND quantity <= 0;
+            AND quantity <= 0
+            AND groupedDesign IS NULL
+            AND groupedPo IS NULL;
 
         -- Adds a Design Order record if an 'active' record doesn't exist for that design.
         DECLARE @demandInserted TABLE (
@@ -224,7 +350,9 @@ BEGIN
             [status],
             quantity,
             createBy,
-            orderType
+            orderType,
+            groupedDesign,
+            groupedPo
         )
         OUTPUT
             INSERTED.design,
@@ -240,8 +368,22 @@ BEGIN
             1,
             a.quantity,
             'no-reply@levelwear.com',
-            @demandOrderType
+            @demandOrderType,
+            demandLink.groupedDesign,
+            demandLink.groupedPo
         FROM #offShoreSKUs a
+        OUTER APPLY (
+            SELECT TOP (1) linked.groupedDesign, linked.groupedPo
+            FROM dbo.DESIGN_ORDERS linked WITH (UPDLOCK, HOLDLOCK)
+            WHERE linked.design = a.id
+                AND linked.vendor = a.vendor
+                AND linked.po IS NULL
+                AND linked.[status] < 2
+                AND ((@demandOrderType = 1 AND linked.orderType IN (1, 2, 3))
+                    OR (@demandOrderType = 4 AND linked.orderType = 4))
+                AND (linked.groupedDesign IS NOT NULL OR linked.groupedPo IS NOT NULL)
+            ORDER BY CASE WHEN linked.groupedPo IS NOT NULL THEN 0 ELSE 1 END, linked.id
+        ) demandLink
         WHERE NOT EXISTS (
             SELECT 1
             FROM DESIGN_ORDERS do WITH (UPDLOCK, SERIALIZABLE)
@@ -297,7 +439,8 @@ BEGIN
         DECLARE @bonusAdjusted TABLE (
             designId VARCHAR(12) NOT NULL,
             previousQuantity INT NOT NULL,
-            newQuantity INT NOT NULL
+            newQuantity INT NOT NULL,
+            depletedDemandId INT
         );
 
         -- Removes bonus for designs that are no longer on this order, whether or not a bonus was submitted.
@@ -306,11 +449,13 @@ BEGIN
         OUTPUT
             INSERTED.design,
             dod.quantity,
-            0
+            0,
+            CASE WHEN DELETED.quantity > 0 AND INSERTED.quantity <= 0 THEN INSERTED.id END
         INTO @bonusAdjusted (
             designId,
             previousQuantity,
-            newQuantity
+            newQuantity,
+            depletedDemandId
         )
         FROM DESIGN_ORDERS do
         JOIN DESIGN_ORDER_DTL dod
@@ -367,11 +512,13 @@ BEGIN
             OUTPUT
                 INSERTED.design,
                 ISNULL(dod.quantity, 0),
-                target.quantity
+                target.quantity,
+                CASE WHEN DELETED.quantity > 0 AND INSERTED.quantity <= 0 THEN INSERTED.id END
             INTO @bonusAdjusted (
                 designId,
                 previousQuantity,
-                newQuantity
+                newQuantity,
+                depletedDemandId
             )
             FROM @targetBonus target
             JOIN DESIGN_ORDERS do
@@ -414,7 +561,9 @@ BEGIN
                 [status],
                 quantity,
                 createBy,
-                orderType
+                orderType,
+                groupedDesign,
+                groupedPo
             )
             OUTPUT
                 INSERTED.design,
@@ -432,8 +581,21 @@ BEGIN
                 1,
                 target.quantity,
                 'no-reply@levelwear.com',
-                3
+                3,
+                demandLink.groupedDesign,
+                demandLink.groupedPo
             FROM @targetBonus target
+            OUTER APPLY (
+                SELECT TOP (1) linked.groupedDesign, linked.groupedPo
+                FROM dbo.DESIGN_ORDERS linked WITH (UPDLOCK, HOLDLOCK)
+                WHERE linked.design = target.designId
+                    AND linked.vendor = target.vendor
+                    AND linked.po IS NULL
+                    AND linked.[status] < 2
+                    AND linked.orderType IN (1, 2, 3)
+                    AND (linked.groupedDesign IS NOT NULL OR linked.groupedPo IS NOT NULL)
+                ORDER BY CASE WHEN linked.groupedPo IS NOT NULL THEN 0 ELSE 1 END, linked.id
+            ) demandLink
             WHERE target.quantity > 0
                 AND NOT EXISTS (
                     SELECT 1
@@ -480,7 +642,142 @@ BEGIN
         WHERE [status] < 2
             AND orderType = 3
             AND quantity <= 0
-            AND @testData = 0;
+            AND @testData = 0
+            AND groupedDesign IS NULL
+            AND groupedPo IS NULL;
+
+        -- Reconcile grouped rows after both demand types have had a chance to replace lost demand.
+        DECLARE @zeroGroupedRows TABLE (
+            id INT NOT NULL PRIMARY KEY,
+            designId CHAR(12) NOT NULL,
+            vendor CHAR(5) NOT NULL,
+            groupedDesign CHAR(12) NULL,
+            groupedPo CHAR(6) NULL,
+            keepRow BIT NOT NULL,
+            justDepleted BIT NOT NULL
+        );
+
+        ;WITH depleted AS (
+            SELECT depletedDemandId FROM @adjusted WHERE depletedDemandId IS NOT NULL
+            UNION
+            SELECT depletedDemandId FROM @removedOrderDemand WHERE depletedDemandId IS NOT NULL
+            UNION
+            SELECT depletedDemandId FROM @bonusAdjusted WHERE depletedDemandId IS NOT NULL
+        ), zeroGroupedRows AS (
+            SELECT
+                demand.id, demand.design, demand.vendor,
+                demand.groupedDesign, demand.groupedPo,
+                ROW_NUMBER() OVER (
+                    PARTITION BY demand.design, demand.vendor
+                    ORDER BY CASE WHEN demand.groupedPo IS NOT NULL THEN 0 ELSE 1 END, demand.id
+                ) AS rowRank,
+                MAX(CASE WHEN depleted.depletedDemandId IS NOT NULL THEN 1 ELSE 0 END) OVER (
+                    PARTITION BY demand.design, demand.vendor
+                ) AS justDepleted
+            FROM dbo.DESIGN_ORDERS demand WITH (UPDLOCK, HOLDLOCK)
+            LEFT JOIN depleted ON depleted.depletedDemandId = demand.id
+            WHERE demand.po IS NULL
+                AND demand.[status] < 2
+                AND demand.quantity <= 0
+                AND ((@demandOrderType IN (1, 4) AND demand.orderType = @demandOrderType)
+                    OR (@testData = 0 AND demand.orderType = 3))
+                AND (demand.groupedDesign IS NOT NULL OR demand.groupedPo IS NOT NULL)
+        )
+        INSERT INTO @zeroGroupedRows (
+            id, designId, vendor, groupedDesign, groupedPo, keepRow, justDepleted
+        )
+        SELECT
+            candidate.id, candidate.design, candidate.vendor,
+            candidate.groupedDesign, candidate.groupedPo,
+            CASE WHEN candidate.groupedPo IS NOT NULL AND candidate.rowRank = 1
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM dbo.DESIGN_ORDERS remaining WITH (UPDLOCK, HOLDLOCK)
+                    WHERE remaining.design = candidate.design
+                        AND remaining.vendor = candidate.vendor
+                        AND remaining.po IS NULL
+                        AND remaining.[status] < 2
+                        AND ((@testData = 0 AND remaining.orderType IN (1, 2, 3))
+                            OR (@testData = 1 AND remaining.orderType = 4))
+                        AND NOT EXISTS (SELECT 1 FROM zeroGroupedRows other WHERE other.id = remaining.id)
+                )
+            THEN 1 ELSE 0 END,
+            candidate.justDepleted
+        FROM zeroGroupedRows candidate;
+
+        UPDATE demand
+        SET quantity = 0
+        FROM dbo.DESIGN_ORDERS demand
+        JOIN @zeroGroupedRows candidate ON candidate.id = demand.id
+        WHERE candidate.keepRow = 1 AND demand.quantity <> 0;
+
+        DELETE demand
+        FROM dbo.DESIGN_ORDERS demand
+        JOIN @zeroGroupedRows candidate ON candidate.id = demand.id
+        WHERE candidate.keepRow = 0;
+
+        -- Clear a reciprocal link only when the other design lost its last active row.
+        UPDATE partner
+        SET groupedDesign = NULL
+        FROM dbo.DESIGN_ORDERS partner
+        JOIN @zeroGroupedRows removed
+            ON removed.groupedDesign = partner.design
+            AND removed.vendor = partner.vendor
+            AND removed.designId = partner.groupedDesign
+        WHERE removed.keepRow = 0
+            AND removed.groupedPo IS NULL
+            AND partner.groupedPo IS NULL
+            AND partner.po IS NULL
+            AND partner.[status] < 2
+            AND ((@testData = 0 AND partner.orderType IN (1, 2, 3))
+                OR (@testData = 1 AND partner.orderType = 4))
+            AND NOT EXISTS (
+                SELECT 1
+                FROM dbo.DESIGN_ORDERS remaining WITH (UPDLOCK, HOLDLOCK)
+                WHERE remaining.design = removed.designId
+                    AND remaining.vendor = removed.vendor
+                    AND remaining.po IS NULL
+                    AND remaining.[status] < 2
+                    AND ((@testData = 0 AND remaining.orderType IN (1, 2, 3))
+                        OR (@testData = 1 AND remaining.orderType = 4))
+            );
+
+        DECLARE @lostCommitments TABLE (
+            designId CHAR(12) NOT NULL,
+            groupedPo CHAR(6) NOT NULL,
+            commitment INT NOT NULL
+        );
+
+        INSERT INTO @lostCommitments (designId, groupedPo, commitment)
+        SELECT
+            waiting.designId, waiting.groupedPo,
+            CASE WHEN firstLine.unitCount < 80 THEN 80 - firstLine.unitCount ELSE 0 END
+        FROM @zeroGroupedRows waiting
+        JOIN dbo.OFFSHORE_DESIGN_ORDER_DTL firstLine
+            ON firstLine.po = waiting.groupedPo
+            AND firstLine.designId = waiting.groupedDesign
+            AND firstLine.cancelledAt IS NULL
+        JOIN dbo.OFFSHORE_DESIGN_ORDER_HDR firstPo
+            ON firstPo.po = firstLine.po
+            AND firstPo.vendor = waiting.vendor
+            AND firstPo.cancelledAt IS NULL
+        WHERE waiting.keepRow = 1 AND waiting.justDepleted = 1;
+
+        INSERT INTO dbo.OFFSHORE_DESIGN_TIMELINE (
+            po, designId, quoteRequest, createdBy, messageType, [message]
+        )
+        SELECT
+            lost.groupedPo, lost.designId, 0, 'no-reply@levelwear.com', 'SYSTEM',
+            CONCAT('Grouped design ', RTRIM(lost.designId), ' no longer has demand. Its MOQ commitment of ',
+                lost.commitment, ' needs a decision.')
+        FROM @lostCommitments lost;
+
+        SET @lostGroupedDemand = (
+            SELECT RTRIM(designId) AS designId, RTRIM(groupedPo) AS groupedPo, commitment
+            FROM @lostCommitments
+            ORDER BY designId, groupedPo
+            FOR JSON PATH
+        );
 
         INSERT INTO dbo.ORDER_TIMELINE (
             id,
@@ -1003,7 +1300,8 @@ BEGIN
             eta,
             etd,
             designOrdersId,
-            quantity
+            quantity,
+            preProduction
         )
         OUTPUT
             INSERTED.designId,
@@ -1031,7 +1329,9 @@ BEGIN
             DATEADD(WEEk, 1, SYSDATETIME()),
             designOrder.id,
             -- Physical sample count; NULL for digital-only, including automatic requests without a selection.
-            CASE WHEN selected.physical = 1 THEN COALESCE(selected.quantity, 1) END
+            CASE WHEN selected.physical = 1 THEN COALESCE(selected.quantity, 1) END,
+            -- Approving or cancelling a pre-production request retires its PRE_PRODUCTION demand.
+            CASE WHEN @demandOrderType = 5 THEN 1 ELSE 0 END
         -- One row per design and vendor of this order's demand (its newest demand row): the unique index
         -- allows one non-cancelled request per design and vendor, and NOT EXISTS below cannot catch
         -- duplicates produced by this same SELECT.
@@ -1224,6 +1524,7 @@ BEGIN
                 SYSDATETIME(),
                 2,
                 CONCAT(
+                    CASE WHEN @demandOrderType = 5 THEN 'Pre-production ' END,
                     CASE
                         WHEN @count > 1 THEN 'Sample Requests were created for designs:'
                         ELSE 'Sample Request was created for design:'

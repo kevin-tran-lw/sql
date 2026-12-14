@@ -43,12 +43,12 @@ SELECT TOP 1 * FROM CRCDATA.DBO.PO10 WHERE PO_NUMB = '044283'
 SELECT  * FROM CRCDATA.DBO.PO11 WHERE ITEM_NUMB = 'CHEL10973001 '
 SELECT  * FROM CRCDATA.DBO.PO11 WHERE PO_NUMB = '044369'
 SELECT * FROM crcdata..dashboard_user a  WHERE a.email = 'vivian.leung@levelwear.com'
-    
-SELECT view_design_order, view_design_sample, approve_quote, create_design_order, create_design_sample, * 
-FROM CRCDATA..DASHBOARD_USER WHERE email = 'kevin.tran@levelwear.com'
 
-SELECT view_design_order, view_design_sample, approve_quote, create_design_order, create_design_sample, * 
-FROM CRCDATA..DASHBOARD_USER WHERE email = 'nancy.hao@levelwear.com'
+-- SELECT view_design_order, view_design_sample, approve_quote, create_design_order, create_design_sample, * 
+-- FROM CRCDATA..DASHBOARD_USER WHERE email = 'kevin.tran@levelwear.com'
+
+-- SELECT view_design_order, view_design_sample, approve_quote, create_design_order, create_design_sample, * 
+-- FROM CRCDATA..DASHBOARD_USER WHERE email = 'nancy.hao@levelwear.com'
 
 -- SELECT view_design_order, view_design_sample, approve_quote, create_design_order, create_design_sample,* 
 -- FROM CRCDATA..DASHBOARD_USER WHERE email = 'vivian.leung@levelwear.com'
@@ -64,10 +64,10 @@ FROM CRCDATA..DASHBOARD_USER WHERE email = 'nancy.hao@levelwear.com'
 -- FROM crcdata..DASHBOARD_USER a 
 -- WHERE a.email = 'kevin.tran@levelwear.com'
 
-UPDATE a 
-SET a.view_design_order = 1, a.view_design_sample = 1, a.approve_quote = 1, a.create_design_order = 1, a.create_design_sample = 1
-FROM crcdata..DASHBOARD_USER a 
-WHERE a.email = 'nancy.hao@levelwear.com'
+-- UPDATE a 
+-- SET a.view_design_order = 1, a.view_design_sample = 1, a.approve_quote = 1, a.create_design_order = 1, a.create_design_sample = 1
+-- FROM crcdata..DASHBOARD_USER a 
+-- WHERE a.email = 'nancy.hao@levelwear.com'
 
 -- UPDATE a 
 -- SET a.view_design_order = 1, a.view_design_sample = 1, a.approve_quote = 1, a.create_design_order = 0, a.create_design_sample = 0
