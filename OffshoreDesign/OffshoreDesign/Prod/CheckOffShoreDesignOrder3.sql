@@ -18,7 +18,9 @@ CREATE OR ALTER PROCEDURE dbo.CheckOffShoreDesignOrder3
     -- Optional JSON object mapping design IDs to {type, quantity}. Legacy format strings default to one.
     @sampleRequests NVARCHAR(MAX) = NULL,
     -- Newly depleted waiting designs as JSON. Read only after committing the outer transaction.
-    @lostGroupedDemand NVARCHAR(MAX) = NULL OUTPUT
+    @lostGroupedDemand NVARCHAR(MAX) = NULL OUTPUT,
+    -- Optional Manager Approval pairs: [{ "design": "...", "partner": "...", "groupedBy": "..." }].
+    @moqGroups NVARCHAR(MAX) = NULL
 AS
 BEGIN
     /*
@@ -799,6 +801,284 @@ BEGIN
                     AND poHeader.createdAt >= qr.createdAt
             );
 
+        -- Apply Manager Approval groups before checking whether either design needs a sample.
+        DECLARE @moqMembers TABLE (
+            designId VARCHAR(12) NOT NULL PRIMARY KEY,
+            partnerId VARCHAR(12) NOT NULL,
+            vendor VARCHAR(5) NOT NULL,
+            groupedBy NVARCHAR(200) NOT NULL,
+            groupQuantity INT NOT NULL
+        );
+
+        IF @moqGroups IS NOT NULL
+        BEGIN
+            IF @demandOrderType NOT IN (1, 4)
+                THROW 50030, 'MOQ grouping is only available for regular Offshore demand.', 1;
+
+            IF ISJSON(@moqGroups) <> 1
+                THROW 50030, 'MOQ groups must be a JSON array of design pairs.', 1;
+
+            -- Wrapping the payload exposes its JSON type without requiring SQL Server 2022.
+            IF NOT EXISTS (SELECT 1 FROM OPENJSON(CONCAT(N'[', @moqGroups, N']')) WHERE [type] = 4)
+                THROW 50030, 'MOQ groups must be a JSON array of design pairs.', 1;
+
+            DECLARE @moqPairs TABLE (
+                designId VARCHAR(12) NULL,
+                partnerId VARCHAR(12) NULL,
+                groupedBy NVARCHAR(200) NULL,
+                vendor VARCHAR(5) NULL
+            );
+
+            INSERT INTO @moqPairs (designId, partnerId, groupedBy)
+            SELECT
+                CASE WHEN LEN(clean.designId) BETWEEN 1 AND 12 THEN clean.designId END,
+                CASE WHEN LEN(clean.partnerId) BETWEEN 1 AND 12 THEN clean.partnerId END,
+                CASE WHEN LEN(clean.groupedBy) BETWEEN 1 AND 200 THEN clean.groupedBy END
+            FROM OPENJSON(@moqGroups) item
+            OUTER APPLY OPENJSON(CASE WHEN item.[type] = 5 THEN item.[value] ELSE N'{}' END) WITH (
+                designId NVARCHAR(MAX) '$.design',
+                partnerId NVARCHAR(MAX) '$.partner',
+                groupedBy NVARCHAR(MAX) '$.groupedBy'
+            ) pair
+            CROSS APPLY (
+                SELECT LTRIM(RTRIM(pair.designId)) AS designId, LTRIM(RTRIM(pair.partnerId)) AS partnerId,
+                    LTRIM(RTRIM(pair.groupedBy)) AS groupedBy
+            ) clean;
+
+            IF NOT EXISTS (SELECT 1 FROM @moqPairs)
+                OR EXISTS (
+                    SELECT 1 FROM @moqPairs
+                    WHERE designId IS NULL OR partnerId IS NULL OR designId = partnerId OR groupedBy IS NULL
+                )
+                THROW 50031, 'Each MOQ group needs two different design IDs and the grouping manager''s email.', 1;
+
+            IF EXISTS (
+                SELECT designId
+                FROM (SELECT designId FROM @moqPairs UNION ALL SELECT partnerId FROM @moqPairs) members
+                GROUP BY designId
+                HAVING COUNT(*) > 1
+            )
+                THROW 50032, 'A design can appear in only one MOQ group.', 1;
+
+            -- Hold the active rows and key ranges for both designs through validation, linking and sample creation.
+            DECLARE @moqDemand TABLE (
+                id INT NOT NULL PRIMARY KEY,
+                designId VARCHAR(12) NOT NULL,
+                vendor VARCHAR(5) NOT NULL,
+                orderType INT NOT NULL,
+                quantity INT NULL,
+                groupedDesign VARCHAR(12) NULL,
+                groupedPo CHAR(6) NULL
+            );
+
+            INSERT INTO @moqDemand (id, designId, vendor, orderType, quantity, groupedDesign, groupedPo)
+            SELECT demand.id, demand.design, demand.vendor, demand.orderType, demand.quantity,
+                demand.groupedDesign, demand.groupedPo
+            FROM (SELECT designId FROM @moqPairs UNION ALL SELECT partnerId FROM @moqPairs) member
+            JOIN dbo.DESIGN_ORDERS demand WITH (UPDLOCK, HOLDLOCK)
+                ON demand.design = member.designId
+            WHERE demand.po IS NULL
+                AND demand.[status] < 2
+                AND NULLIF(LTRIM(RTRIM(demand.vendor)), '') IS NOT NULL
+                AND ((@demandOrderType = 1 AND demand.orderType IN (1, 2, 3))
+                    OR (@demandOrderType = 4 AND demand.orderType = 4));
+
+            UPDATE pair
+            SET vendor = orderVendor.vendor
+            FROM @moqPairs pair
+            CROSS APPLY (
+                SELECT MIN(demand.vendor) AS vendor
+                FROM @moqDemand demand
+                JOIN dbo.DESIGN_ORDER_DTL detail ON detail.id = demand.id
+                WHERE demand.designId = pair.designId
+                    AND demand.orderType = @demandOrderType
+                    AND demand.quantity > 0
+                    AND detail.orderId = @id
+                    AND detail.quantity > 0
+                HAVING COUNT(DISTINCT demand.vendor) = 1
+            ) orderVendor;
+
+            IF EXISTS (SELECT 1 FROM @moqPairs WHERE vendor IS NULL)
+                THROW 50033, 'The design being grouped must have active Offshore demand on this order with one vendor.', 1;
+
+            IF EXISTS (
+                SELECT 1
+                FROM @moqDemand demand
+                WHERE demand.groupedPo IS NOT NULL
+                    OR EXISTS (
+                        SELECT 1
+                        FROM dbo.DESIGN_ORDERS linked WITH (UPDLOCK, HOLDLOCK)
+                        WHERE linked.design = demand.groupedDesign
+                            AND linked.vendor = demand.vendor
+                            AND linked.groupedDesign = demand.designId
+                            AND linked.po IS NULL
+                            AND linked.[status] < 2
+                            AND ((@demandOrderType = 1 AND linked.orderType IN (1, 2, 3))
+                                OR (@demandOrderType = 4 AND linked.orderType = 4))
+                    )
+            )
+                THROW 50034, 'A design already in an MOQ group or waiting on a grouped PO cannot be grouped again.', 1;
+
+            IF EXISTS (
+                SELECT 1
+                FROM @moqPairs pair
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM @moqDemand partner
+                    WHERE partner.designId = pair.partnerId AND partner.vendor = pair.vendor AND partner.quantity > 0
+                )
+            )
+                THROW 50035, 'The MOQ partner must have active demand with the same Offshore vendor.', 1;
+
+            IF EXISTS (
+                SELECT 1
+                FROM @moqPairs pair
+                OUTER APPLY (
+                    SELECT TOP (1) design.method
+                    FROM dbo.ORDER_DESIGNS design
+                    WHERE design.id = pair.designId
+                    ORDER BY design.variation
+                ) designMethod
+                OUTER APPLY (
+                    SELECT TOP (1) design.method
+                    FROM dbo.ORDER_DESIGNS design
+                    WHERE design.id = pair.partnerId
+                    ORDER BY design.variation
+                ) partnerMethod
+                WHERE NULLIF(LTRIM(RTRIM(designMethod.method)), '') IS NULL
+                    OR NULLIF(LTRIM(RTRIM(partnerMethod.method)), '') IS NULL
+                    OR designMethod.method <> partnerMethod.method
+            )
+                THROW 50036, 'Both designs in an MOQ group must have the same Offshore treatment.', 1;
+
+            INSERT INTO @moqMembers (designId, partnerId, vendor, groupedBy, groupQuantity)
+            SELECT direction.designId, direction.partnerId, pair.vendor, pair.groupedBy, totals.groupQuantity
+            FROM @moqPairs pair
+            CROSS APPLY (
+                SELECT SUM(CASE WHEN demand.orderType IN (2, 4) THEN demand.quantity
+                    ELSE CEILING(demand.quantity * 1.10) END) AS groupQuantity
+                FROM @moqDemand demand
+                WHERE demand.designId IN (pair.designId, pair.partnerId) AND demand.vendor = pair.vendor
+            ) totals
+            CROSS APPLY (VALUES (pair.designId, pair.partnerId), (pair.partnerId, pair.designId))
+                direction(designId, partnerId);
+
+            UPDATE demand
+            SET groupedDesign = member.partnerId
+            FROM dbo.DESIGN_ORDERS demand
+            JOIN @moqDemand activeDemand ON activeDemand.id = demand.id
+            JOIN @moqMembers member ON member.designId = activeDemand.designId AND member.vendor = activeDemand.vendor;
+
+            -- Grouping is an audit message. The status timeline tracks PO, quote and sample state.
+            INSERT INTO dbo.OFFSHORE_DESIGN_TIMELINE (
+                po, designId, quoteRequest, createdBy, messageType, [message]
+            )
+            SELECT
+                NULL, member.designId, 0, member.groupedBy, 'SYSTEM',
+                CONCAT('Grouped with ', RTRIM(member.partnerId), ' for MOQ by ', @approvalActor)
+            FROM @moqMembers member;
+        END;
+
+        -- Pairs grouped by an earlier approval count as one for the Sample Request check too. A design on this
+        -- order that is linked to a partner is added to @moqMembers with the pair's total: its own adjusted demand
+        -- plus the partner's, or the partner's PO line quantity as is when the partner was ordered first.
+        -- A pair is used only if the link is valid both ways, or the partner still has a non-cancelled PO line.
+        DECLARE @moqLinked TABLE (
+            designId VARCHAR(12) NOT NULL,
+            partnerId VARCHAR(12) NOT NULL,
+            vendor VARCHAR(5) NOT NULL,
+            groupedPo CHAR(6) NULL
+        );
+
+        INSERT INTO @moqLinked (designId, partnerId, vendor, groupedPo)
+        SELECT DISTINCT link.designId, link.partnerId, link.vendor, link.groupedPo
+        FROM (
+            SELECT demand.design AS designId, demand.groupedDesign AS partnerId, demand.vendor, demand.groupedPo
+            FROM #offShoreSKUs sku
+            JOIN dbo.DESIGN_ORDERS demand ON demand.design = sku.id
+            WHERE demand.po IS NULL
+                AND demand.[status] < 2
+                AND demand.groupedDesign IS NOT NULL
+                AND NULLIF(LTRIM(RTRIM(demand.vendor)), '') IS NOT NULL
+                AND ((@demandOrderType = 1 AND demand.orderType IN (1, 2, 3))
+                    OR (@demandOrderType = 4 AND demand.orderType = 4))
+        ) link
+        WHERE NOT EXISTS (SELECT 1 FROM @moqMembers member WHERE member.designId = link.designId)
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM dbo.DESIGN_ORDERS partner
+                    WHERE partner.design = link.partnerId
+                        AND partner.vendor = link.vendor
+                        AND partner.groupedDesign = link.designId
+                        AND partner.po IS NULL
+                        AND partner.[status] < 2
+                        AND ((@demandOrderType = 1 AND partner.orderType IN (1, 2, 3))
+                            OR (@demandOrderType = 4 AND partner.orderType = 4))
+                )
+                OR (
+                    link.groupedPo IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                        FROM dbo.OFFSHORE_DESIGN_ORDER_DTL firstLine
+                        JOIN dbo.OFFSHORE_DESIGN_ORDER_HDR firstPo ON firstPo.po = firstLine.po
+                        WHERE firstLine.po = link.groupedPo
+                            AND firstLine.designId = link.partnerId
+                            AND firstLine.cancelledAt IS NULL
+                            AND firstPo.vendor = link.vendor
+                            AND firstPo.cancelledAt IS NULL
+                    )
+                )
+            );
+
+        -- The partner of an unordered pair is checked too, even when it is not on this order.
+        INSERT INTO @moqLinked (designId, partnerId, vendor, groupedPo)
+        SELECT linked.partnerId, linked.designId, linked.vendor, NULL
+        FROM @moqLinked linked
+        WHERE linked.groupedPo IS NULL
+            AND NOT EXISTS (SELECT 1 FROM @moqLinked other WHERE other.designId = linked.partnerId)
+            AND NOT EXISTS (SELECT 1 FROM @moqMembers member WHERE member.designId = linked.partnerId);
+
+        INSERT INTO @moqMembers (designId, partnerId, vendor, groupedBy, groupQuantity)
+        SELECT linked.designId, linked.partnerId, linked.vendor, @approvalActor,
+            ownDemand.quantity
+                + CASE WHEN linked.groupedPo IS NULL THEN partnerDemand.quantity ELSE COALESCE(firstLine.quantity, 0) END
+        FROM (
+            SELECT candidate.designId, candidate.partnerId, candidate.vendor, candidate.groupedPo,
+                ROW_NUMBER() OVER (PARTITION BY candidate.designId ORDER BY candidate.partnerId) AS rn
+            FROM @moqLinked candidate
+        ) linked
+        CROSS APPLY (
+            SELECT COALESCE(SUM(CASE WHEN demand.orderType IN (2, 4) THEN demand.quantity
+                ELSE CEILING(demand.quantity * 1.10) END), 0) AS quantity
+            FROM dbo.DESIGN_ORDERS demand
+            WHERE demand.design = linked.designId
+                AND demand.vendor = linked.vendor
+                AND demand.po IS NULL
+                AND demand.[status] < 2
+                AND ((@demandOrderType = 1 AND demand.orderType IN (1, 2, 3))
+                    OR (@demandOrderType = 4 AND demand.orderType = 4))
+        ) ownDemand
+        CROSS APPLY (
+            SELECT COALESCE(SUM(CASE WHEN demand.orderType IN (2, 4) THEN demand.quantity
+                ELSE CEILING(demand.quantity * 1.10) END), 0) AS quantity
+            FROM dbo.DESIGN_ORDERS demand
+            WHERE demand.design = linked.partnerId
+                AND demand.vendor = linked.vendor
+                AND demand.po IS NULL
+                AND demand.[status] < 2
+                AND ((@demandOrderType = 1 AND demand.orderType IN (1, 2, 3))
+                    OR (@demandOrderType = 4 AND demand.orderType = 4))
+        ) partnerDemand
+        OUTER APPLY (
+            SELECT MAX(line.unitCount) AS quantity
+            FROM dbo.OFFSHORE_DESIGN_ORDER_DTL line
+            WHERE line.po = linked.groupedPo
+                AND line.designId = linked.partnerId
+                AND line.cancelledAt IS NULL
+        ) firstLine
+        WHERE linked.rn = 1;
+
         -- ===================================== Sample Requests ========================================
 
         DECLARE @sampleSelection TABLE (
@@ -1238,10 +1518,9 @@ BEGIN
             designOrder.id,
             -- Physical sample count; NULL for digital-only, including automatic requests without a selection.
             CASE WHEN selected.physical = 1 THEN COALESCE(selected.quantity, 1) END
-        -- One row per design and vendor of this order's demand (its newest demand row): the unique index
-        -- allows one non-cancelled request per design and vendor, and NOT EXISTS below cannot catch
-        -- duplicates produced by this same SELECT.
-        FROM (SELECT DISTINCT id FROM #offShoreSKUs) a
+        -- Check both members of each newly grouped pair, including a partner outside this order.
+        -- Choose one active demand row per design and vendor so this INSERT cannot create duplicates.
+        FROM (SELECT id FROM #offShoreSKUs UNION SELECT designId FROM @moqMembers) a
         LEFT JOIN @sampleSelection selected ON selected.designId = a.id
         CROSS APPLY (
             SELECT orderDemand.id, orderDemand.vendor, orderDemand.po, orderDemand.[status]
@@ -1251,20 +1530,31 @@ BEGIN
                     activeDemand.vendor,
                     activeDemand.po,
                     activeDemand.[status],
-                    ROW_NUMBER() OVER (PARTITION BY activeDemand.vendor ORDER BY activeDemand.id DESC) AS rn
+                    ROW_NUMBER() OVER (
+                        PARTITION BY activeDemand.vendor
+                        ORDER BY CASE
+                            WHEN activeDemand.orderType = @demandOrderType AND detail.id IS NOT NULL THEN 0
+                            WHEN activeDemand.orderType = @demandOrderType THEN 1
+                            ELSE 2
+                        END, activeDemand.id DESC
+                    ) AS rn
                 FROM dbo.DESIGN_ORDERS activeDemand
+                LEFT JOIN dbo.DESIGN_ORDER_DTL detail ON detail.id = activeDemand.id AND detail.orderId = @id
+                LEFT JOIN @moqMembers member ON member.designId = a.id AND member.vendor = activeDemand.vendor
                 WHERE activeDemand.design = a.id
                     AND activeDemand.[status] < 2
-                    AND activeDemand.orderType = @demandOrderType
                     AND activeDemand.po IS NULL
                     AND activeDemand.vendor IS NOT NULL
-                    AND EXISTS (
-                        SELECT 1 FROM dbo.DESIGN_ORDER_DTL detail
-                        WHERE detail.id = activeDemand.id AND detail.orderId = @id
+                    AND (
+                        (activeDemand.orderType = @demandOrderType AND detail.id IS NOT NULL)
+                        OR (member.designId IS NOT NULL AND activeDemand.quantity > 0
+                            AND ((@demandOrderType = 1 AND activeDemand.orderType IN (1, 2, 3))
+                                OR (@demandOrderType = 4 AND activeDemand.orderType = 4)))
                     )
             ) orderDemand
             WHERE orderDemand.rn = 1
         ) designOrder
+        LEFT JOIN @moqMembers moq ON moq.designId = a.id AND moq.vendor = designOrder.vendor
         -- Production mode combines ORDER, IN_HOUSE and ORDER_BONUS for the vendor. Test mode uses
         -- only isolated TEST demand. The 10% safety amount does not apply to IN_HOUSE or TEST.
         -- Test mode skips only the physical/quantity threshold; every other guard still applies.
@@ -1272,7 +1562,7 @@ BEGIN
             @testData = 1
             OR selected.designId IS NOT NULL
             OR (
-                (
+                COALESCE(moq.groupQuantity, (
                     SELECT SUM(CASE
                         WHEN combinedDemand.orderType IN (2, 4) THEN combinedDemand.quantity
                         ELSE CEILING(combinedDemand.quantity * 1.10)
@@ -1286,7 +1576,7 @@ BEGIN
                             (@testData = 1 AND combinedDemand.orderType = 4)
                             OR (@testData = 0 AND combinedDemand.orderType IN (1, 2, 3))
                         )
-                ) >= 101
+                )) >= 101
                 AND NOT EXISTS (
                     SELECT 1
                     FROM CRCDATA..PO11 po11
