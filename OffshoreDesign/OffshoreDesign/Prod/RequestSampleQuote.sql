@@ -267,29 +267,69 @@ BEGIN
                         AND (upgraded.addedPhysical = 1 OR upgraded.nextStatus <> upgraded.previousStatus);
                 END;
 
-                -- The design's combined ORDER, IN_HOUSE and ORDER_BONUS demand for the vendor decides the
-                -- threshold, with 10% added to ORDER and ORDER_BONUS. An explicit selection
-                -- overrides the automatic quantity and purchase-history recommendation. Test mode always
-                -- creates the Sample Request.
+                -- The automatic threshold uses the vendor's adjusted demand for this design and its MOQ partner.
+                -- Explicit selections and test mode bypass the automatic quantity and purchase-history checks.
+                DECLARE @sampleDemandQuantity BIGINT = 0;
+                IF @testData = 0 AND @mode = 0
+                BEGIN
+                    DECLARE @groupedDesign VARCHAR(12) = NULL, @groupedPo CHAR(6) = NULL;
+
+                    SELECT TOP (1)
+                        @groupedDesign = demand.groupedDesign,
+                        @groupedPo = demand.groupedPo
+                    FROM dbo.DESIGN_ORDERS demand
+                    WHERE demand.design = @designId
+                        AND demand.vendor = @vendor
+                        AND demand.po IS NULL
+                        AND demand.[status] < 2
+                        AND demand.orderType IN (1, 2, 3)
+                        AND demand.groupedDesign IS NOT NULL
+                    ORDER BY CASE WHEN demand.groupedPo IS NOT NULL THEN 0 ELSE 1 END, demand.id;
+
+                    -- Before either design is ordered, the partner must link back in the same active cycle.
+                    SELECT @sampleDemandQuantity = COALESCE(SUM(CASE
+                        WHEN demand.orderType = 2 THEN demand.quantity
+                        ELSE CEILING(demand.quantity * 1.10)
+                    END), 0)
+                    FROM dbo.DESIGN_ORDERS demand
+                    WHERE demand.vendor = @vendor
+                        AND demand.po IS NULL
+                        AND demand.[status] < 2
+                        AND demand.orderType IN (1, 2, 3)
+                        AND (
+                            demand.design = @designId
+                            OR (
+                                @groupedPo IS NULL AND demand.design = @groupedDesign
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM dbo.DESIGN_ORDERS partner
+                                    WHERE partner.design = @groupedDesign
+                                        AND partner.vendor = @vendor
+                                        AND partner.groupedDesign = @designId
+                                        AND partner.po IS NULL
+                                        AND partner.[status] < 2
+                                        AND partner.orderType IN (1, 2, 3)
+                                )
+                            )
+                        );
+
+                    -- The partner's booked quantity already includes any overage.
+                    IF @groupedPo IS NOT NULL
+                        SELECT @sampleDemandQuantity = @sampleDemandQuantity + COALESCE(MAX(firstLine.unitCount), 0)
+                        FROM dbo.OFFSHORE_DESIGN_ORDER_DTL firstLine
+                        JOIN dbo.OFFSHORE_DESIGN_ORDER_HDR firstPo ON firstPo.po = firstLine.po
+                        WHERE firstLine.po = @groupedPo
+                            AND firstLine.designId = @groupedDesign
+                            AND firstLine.cancelledAt IS NULL
+                            AND firstPo.vendor = @vendor
+                            AND firstPo.cancelledAt IS NULL;
+                END;
+
                 IF (
                         @testData = 1
                         OR @mode <> 0
                         OR (
-                            (
-                                SELECT SUM(CASE
-                                    WHEN combinedDemand.orderType IN (2, 4) THEN combinedDemand.quantity
-                                    ELSE CEILING(combinedDemand.quantity * 1.10)
-                                END)
-                                FROM dbo.DESIGN_ORDERS combinedDemand
-                                WHERE combinedDemand.design = @designId
-                                    AND combinedDemand.vendor = @vendor
-                                    AND combinedDemand.po IS NULL
-                                    AND combinedDemand.[status] < 2
-                                    AND (
-                                        (@testData = 1 AND combinedDemand.orderType = 4)
-                                        OR (@testData = 0 AND combinedDemand.orderType IN (1, 2, 3))
-                                    )
-                            ) >= 101
+                            @sampleDemandQuantity >= 101
                             AND NOT EXISTS (SELECT 1 FROM CRCDATA..PO11 WHERE ITEM_NUMB = @designId)
                         )
                     )
