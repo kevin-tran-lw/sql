@@ -533,15 +533,35 @@ BEGIN
             AND groupedPo IS NULL;
 
         -- Reconcile grouped rows after both demand types have had a chance to replace lost demand.
+        -- Only designs whose grouped row this call depleted are examined, found by row id, so a call that
+        -- depletes no grouped demand (every call until grouping is in use) reads and locks nothing else.
         DECLARE @zeroGroupedRows TABLE (
             id INT NOT NULL PRIMARY KEY,
             designId CHAR(12) NOT NULL,
-            vendor CHAR(5) NOT NULL,
+            vendor VARCHAR(5) NULL,
             groupedDesign CHAR(12) NULL,
             groupedPo CHAR(6) NULL,
             keepRow BIT NOT NULL,
             justDepleted BIT NOT NULL
         );
+
+        DECLARE @depletedDesigns TABLE (
+            designId CHAR(12) NOT NULL,
+            vendor VARCHAR(5) NULL
+        );
+
+        ;WITH depleted AS (
+            SELECT depletedDemandId FROM @adjusted WHERE depletedDemandId IS NOT NULL
+            UNION
+            SELECT depletedDemandId FROM @removedOrderDemand WHERE depletedDemandId IS NOT NULL
+            UNION
+            SELECT depletedDemandId FROM @bonusAdjusted WHERE depletedDemandId IS NOT NULL
+        )
+        INSERT INTO @depletedDesigns (designId, vendor)
+        SELECT DISTINCT demand.design, demand.vendor
+        FROM depleted
+        JOIN dbo.DESIGN_ORDERS demand ON demand.id = depleted.depletedDemandId
+        WHERE demand.groupedDesign IS NOT NULL OR demand.groupedPo IS NOT NULL;
 
         ;WITH depleted AS (
             SELECT depletedDemandId FROM @adjusted WHERE depletedDemandId IS NOT NULL
@@ -560,7 +580,10 @@ BEGIN
                 MAX(CASE WHEN depleted.depletedDemandId IS NOT NULL THEN 1 ELSE 0 END) OVER (
                     PARTITION BY demand.design, demand.vendor
                 ) AS justDepleted
-            FROM dbo.DESIGN_ORDERS demand WITH (UPDLOCK, HOLDLOCK)
+            FROM @depletedDesigns scope
+            JOIN dbo.DESIGN_ORDERS demand WITH (UPDLOCK, HOLDLOCK)
+                ON demand.design = scope.designId
+                AND demand.vendor = scope.vendor
             LEFT JOIN depleted ON depleted.depletedDemandId = demand.id
             WHERE demand.po IS NULL
                 AND demand.[status] < 2
